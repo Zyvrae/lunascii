@@ -51,7 +51,16 @@ pub struct Tunnel {
 impl Tunnel {
     pub fn new(cols: usize, rows: usize) -> Tunnel {
         let n = (cols + 1) * (rows + 1);
-        Tunnel { cols, rows, f: 18.0 * cols as f64 / 64.0, u: vec![0.0; n], v: vec![0.0; n], z: vec![0.0; n], l: vec![0.0; n], ramp: indices(RAMP) }
+        Tunnel {
+            cols,
+            rows,
+            f: 18.0 * cols as f64 / 64.0,
+            u: vec![0.0; n],
+            v: vec![0.0; n],
+            z: vec![0.0; n],
+            l: vec![0.0; n],
+            ramp: indices(RAMP),
+        }
     }
 }
 
@@ -97,7 +106,7 @@ impl Look for Tunnel {
                 let bb = b.max(0.0).powf(0.8);
                 let i = ((bb * top as f64).round() as usize).min(top);
                 // Cool light tiles, the dark ones a little warmer.
-                let rgb = mix([30, 60, 120], [140, 230, 255], bb as f32);
+                let rgb = mix([50, 95, 170], [170, 240, 255], bb as f32);
                 let rgb = mix(rgb, [255, 190, 120], (1.0 - light as f32) * 0.25);
                 grid.cells[r * cols + c] = Cell::new(self.ramp[i], rgb);
             }

@@ -14,15 +14,15 @@ const MAX: f32 = 36.0;
 const RAMP: &str = " .:;!+*#%@";
 const COLOURS: [[u8; 3]; 10] = [
     [0, 0, 0],
-    [110, 18, 6],
-    [150, 32, 8],
-    [190, 55, 10],
-    [220, 85, 14],
-    [238, 118, 20],
-    [248, 155, 38],
-    [255, 195, 70],
-    [255, 228, 130],
-    [255, 250, 215],
+    [185, 38, 12],
+    [215, 58, 14],
+    [235, 85, 18],
+    [248, 115, 24],
+    [255, 145, 34],
+    [255, 178, 52],
+    [255, 208, 92],
+    [255, 234, 150],
+    [255, 252, 225],
 ];
 const RATE: f32 = 24.0;
 const BED: f32 = 0.86;
@@ -54,7 +54,13 @@ impl DoomFire {
         let bed = (0..w)
             .map(|x| {
                 let d = ((2.0 * x as f32 + 1.0) / w as f32 - 1.0).abs() / BED;
-                if d < 0.88 { 1.0 } else if d < 1.0 { ease((1.0 - d) / 0.12) } else { 0.0 }
+                if d < 0.88 {
+                    1.0
+                } else if d < 1.0 {
+                    ease((1.0 - d) / 0.12)
+                } else {
+                    0.0
+                }
             })
             .collect();
         // The original has four tongues across 60 columns; keep about that
@@ -121,16 +127,19 @@ impl DoomFire {
             for i in 0..w {
                 let x = if flip { w - 1 - i } else { i };
                 let r = self.rand.next_f32();
-                let to = x as i32 + if r < 0.3 { -1 } else if r > 0.7 { 1 } else { 0 };
+                let to = x as i32
+                    + if r < 0.3 {
+                        -1
+                    } else if r > 0.7 {
+                        1
+                    } else {
+                        0
+                    };
                 if to < 0 || to >= w as i32 {
                     continue;
                 }
                 // Near the bed the tearing term is under 5 %, so skip its noise there.
-                let tear = if up > 0.2 {
-                    1.0 + 2.2 * up * up * (noise(x as f32 / 5.0, (y as f32 + n) / 6.0) - 0.45).max(0.0)
-                } else {
-                    1.0
-                };
+                let tear = if up > 0.2 { 1.0 + 2.2 * up * up * (noise(x as f32 / 5.0, (y as f32 + n) / 6.0) - 0.45).max(0.0) } else { 1.0 };
                 let v = self.heat[row + x] - self.rand.next_f32() * 2.0 * self.cool[x] * tear;
                 self.heat[row - w + to as usize] = v.max(0.0);
             }

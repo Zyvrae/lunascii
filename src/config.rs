@@ -33,11 +33,14 @@ pub struct Display {
     pub background: String,
     /// Glyph colour for mono clips.
     pub foreground: String,
+    /// Buffer format: "auto" (RGB565 from about 1440p up, to stay
+    /// light), "xrgb8888" or "rgb565".
+    pub pixel_format: String,
 }
 
 impl Default for Display {
     fn default() -> Self {
-        Display { cell_width: 8, cell_height: 16, background: "#000000".into(), foreground: "#c8d0c8".into() }
+        Display { cell_width: 8, cell_height: 16, background: "#000000".into(), foreground: "#c8d0c8".into(), pixel_format: "auto".into() }
     }
 }
 
@@ -58,7 +61,16 @@ pub struct ConvertConfig {
 impl Default for ConvertConfig {
     fn default() -> Self {
         let o = convert::Options::default();
-        ConvertConfig { cell_width: o.cell_w, cell_height: o.cell_h, width: o.target_w, height: o.target_h, ramp: o.ramp, colour: o.colour, fps: o.fps, max_seconds: o.max_secs }
+        ConvertConfig {
+            cell_width: o.cell_w,
+            cell_height: o.cell_h,
+            width: o.target_w,
+            height: o.target_h,
+            ramp: o.ramp,
+            colour: o.colour,
+            fps: o.fps,
+            max_seconds: o.max_secs,
+        }
     }
 }
 
@@ -112,11 +124,19 @@ fn home() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join("lunascii")
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".config"))
+        .join("lunascii")
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".local/share")).join("lunascii")
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".local/share"))
+        .join("lunascii")
 }
 
 pub fn config_path() -> PathBuf {

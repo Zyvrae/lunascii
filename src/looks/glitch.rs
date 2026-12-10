@@ -174,9 +174,8 @@ impl Look for Glitch {
             }
         }
         self.main.copy_from_slice(&self.out);
-        let bare = |main: &[Cell], k: usize, c: i32| {
-            main[k].g == 0 && (c == 0 || main[k - 1].g == 0) && (c == cols - 1 || main[k + 1].g == 0)
-        };
+        let bare =
+            |main: &[Cell], k: usize, c: i32| main[k].g == 0 && (c == 0 || main[k - 1].g == 0) && (c == cols - 1 || main[k + 1].g == 0);
         if split {
             for r in 0..rows {
                 if self.shift[r as usize].abs() < 5 * q {
@@ -202,7 +201,13 @@ impl Look for Glitch {
                 if c + j >= cols {
                     break;
                 }
-                let ch = if j > len - 2 * q { '░' } else if j > len - 5 * q { '▒' } else { '▓' };
+                let ch = if j > len - 2 * q {
+                    '░'
+                } else if j > len - 5 * q {
+                    '▒'
+                } else {
+                    '▓'
+                };
                 for dr in 0..q {
                     if r + dr < rows {
                         self.out[((r + dr) * cols + c + j) as usize] = Cell::new(g(ch), SMEAR);
@@ -222,7 +227,11 @@ impl Look for Glitch {
                 for c in bc.max(0)..(bc + bw).min(cols) {
                     let from = self.ink(r + dr, c + dc);
                     self.out[(r * cols + c) as usize] = if from {
-                        if rnd() < 0.3 { Cell::new(g('▓'), INK) } else { block }
+                        if rnd() < 0.3 {
+                            Cell::new(g('▓'), INK)
+                        } else {
+                            block
+                        }
                     } else if rnd() < 0.15 * s {
                         Cell::new(g('░'), SMEAR)
                     } else {

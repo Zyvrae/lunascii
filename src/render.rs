@@ -1,5 +1,5 @@
-//! Paints a grid into an XRGB8888 pixel buffer, touching only cells that
-//! differ from what that buffer already shows.
+//! Paints a grid into a pixel buffer (XRGB8888 or RGB565), touching only
+//! cells that differ from what that buffer already shows.
 
 use crate::atlas::Atlas;
 use crate::grid::{Cell, Grid};
@@ -17,9 +17,24 @@ pub struct Painter {
     pub bg: [u8; 3],
 }
 
-#[inline]
-fn pack(c: [u8; 3]) -> u32 {
-    0xff00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
+/// A pixel format the painter can write.
+pub trait Pixel: Copy {
+    fn rgb(r: u32, g: u32, b: u32) -> Self;
+}
+
+impl Pixel for u32 {
+    #[inline]
+    fn rgb(r: u32, g: u32, b: u32) -> u32 {
+        0xff00_0000 | r << 16 | g << 8 | b
+    }
+}
+
+/// RGB565: half the memory, and glyph colours are 5-bit already.
+impl Pixel for u16 {
+    #[inline]
+    fn rgb(r: u32, g: u32, b: u32) -> u16 {
+        ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
+    }
 }
 
 impl Painter {
@@ -45,10 +60,10 @@ impl Painter {
     /// Draws every cell of `grid` that differs from `drawn` (the buffer's
     /// current content, updated here) and appends damaged rectangles.
     /// Returns the number of cells drawn.
-    pub fn paint(&mut self, canvas: &mut [u32], stride: usize, grid: &Grid, drawn: &mut [Cell], damage: &mut Vec<Rect>) -> usize {
+    pub fn paint<P: Pixel>(&mut self, canvas: &mut [P], stride: usize, grid: &Grid, drawn: &mut [Cell], damage: &mut Vec<Rect>) -> usize {
         debug_assert_eq!(grid.cols, self.cols);
         debug_assert_eq!(grid.rows, self.rows);
-        let bg = pack(self.bg);
+        let bg = self.bg;
         let mut count = 0;
         for r in 0..self.rows {
             for c in 0..self.cols {
@@ -68,7 +83,7 @@ impl Painter {
                 let atlas = &mut self.atlases[ai].1;
                 let (aw, ah) = (atlas.w, atlas.h);
                 let mask = atlas.mask(cell.g);
-                draw_cell(canvas, stride, [x0, y0, x1, y1], mask, aw, ah, pack(cell.rgb), bg, k == 1);
+                draw_cell(canvas, stride, [x0, y0, x1, y1], mask, aw, ah, cell.rgb, bg);
                 count += 1;
                 let rect = [x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32];
                 match damage.last_mut() {
@@ -81,36 +96,32 @@ impl Painter {
     }
 }
 
-/// Fills a cell box with the background and blends the glyph mask on top,
-/// centred in the box. Glyphs larger than the box are clipped.
+/// Blends the glyph mask over the background, centred in the cell box. Boxes
+/// can be a pixel larger than the mask (when the screen doesn't divide
+/// evenly); the mask's edge pixels are repeated into that slack so block
+/// glyphs tile without seams.
 #[allow(clippy::too_many_arguments)]
-fn draw_cell(canvas: &mut [u32], stride: usize, b: [u32; 4], mask: &[u8], aw: u32, ah: u32, fg: u32, bg: u32, _fine: bool) {
+fn draw_cell<P: Pixel>(canvas: &mut [P], stride: usize, b: [u32; 4], mask: &[u8], aw: u32, ah: u32, fg: [u8; 3], bg: [u8; 3]) {
     let [x0, y0, x1, y1] = b;
     let (bw, bh) = (x1 - x0, y1 - y0);
     let ox = (bw as i32 - aw as i32) / 2;
     let oy = (bh as i32 - ah as i32) / 2;
-    let (fr, fgc, fb) = ((fg >> 16) & 255, (fg >> 8) & 255, fg & 255);
-    let (br, bgc, bb) = ((bg >> 16) & 255, (bg >> 8) & 255, bg & 255);
+    let (fr, fgc, fb) = (fg[0] as u32, fg[1] as u32, fg[2] as u32);
+    let (br, bgc, bb) = (bg[0] as u32, bg[1] as u32, bg[2] as u32);
+    let (fgp, bgp) = (P::rgb(fr, fgc, fb), P::rgb(br, bgc, bb));
     for y in 0..bh {
         let row = &mut canvas[(y0 + y) as usize * stride + x0 as usize..][..bw as usize];
-        let my = y as i32 - oy;
-        if my < 0 || my >= ah as i32 {
-            row.fill(bg);
-            continue;
-        }
+        let my = (y as i32 - oy).clamp(0, ah as i32 - 1);
         let mrow = &mask[my as usize * aw as usize..][..aw as usize];
         for (x, px) in row.iter_mut().enumerate() {
-            let mx = x as i32 - ox;
-            let a = if mx >= 0 && mx < aw as i32 { mrow[mx as usize] as u32 } else { 0 };
+            let mx = (x as i32 - ox).clamp(0, aw as i32 - 1);
+            let a = mrow[mx as usize] as u32;
             *px = match a {
-                0 => bg,
-                255 => fg,
+                0 => bgp,
+                255 => fgp,
                 a => {
                     let n = 255 - a;
-                    let r = (fr * a + br * n) / 255;
-                    let g = (fgc * a + bgc * n) / 255;
-                    let bl = (fb * a + bb * n) / 255;
-                    0xff00_0000 | r << 16 | g << 8 | bl
+                    P::rgb((fr * a + br * n) / 255, (fgc * a + bgc * n) / 255, (fb * a + bb * n) / 255)
                 }
             };
         }
@@ -145,5 +156,38 @@ mod tests {
         dmg.clear();
         assert_eq!(p.paint(&mut canvas, w as usize, &grid, &mut drawn, &mut dmg), 1);
         assert_eq!(canvas[35 * w as usize + 35], 0xff00ff00);
+    }
+
+    #[test]
+    fn uneven_boxes_have_no_seams_between_blocks() {
+        // 3 rows over 50 px: boxes of 16 and 17 px around a 16 px mask
+        let (w, h) = (10u32, 50u32);
+        let mut p = Painter::new(w, h, 1, 3, [0, 0, 0]);
+        let mut canvas = vec![0u32; (w * h) as usize];
+        let mut grid = Grid::new(1, 3);
+        for r in 0..3 {
+            grid.set(0, r, Cell::new(g('█'), [9, 9, 9]));
+        }
+        p.paint(&mut canvas, w as usize, &grid, &mut vec![Cell::INVALID; 3], &mut Vec::new());
+        assert!(canvas.iter().all(|&px| px == 0xff090909));
+    }
+
+    #[test]
+    fn rgb565_matches_xrgb_at_5_bits() {
+        let (w, h) = (16u32, 32u32);
+        let mut grid = Grid::new(2, 2);
+        grid.set(0, 0, Cell::new(g('@'), [248, 128, 64]));
+        grid.set(1, 1, Cell::new(g('█'), [255, 255, 255]));
+        let mut a = vec![0u32; (w * h) as usize];
+        let mut b = vec![0u16; (w * h) as usize];
+        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut a, w as usize, &grid, &mut vec![Cell::INVALID; 4], &mut Vec::new());
+        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut b, w as usize, &grid, &mut vec![Cell::INVALID; 4], &mut Vec::new());
+        for (x, y) in a.iter().zip(&b) {
+            let r = (x >> 16) & 255;
+            let g = (x >> 8) & 255;
+            let bl = x & 255;
+            assert_eq!(<u16 as Pixel>::rgb(r, g, bl), *y);
+        }
+        assert_eq!(b[(w * h - 1) as usize], 0xffff);
     }
 }

@@ -79,10 +79,18 @@ fn fill(m: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, v: u8) {
 fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
     let (hw, hh) = (w / 2, h / 2);
     let quad = |m: &mut [u8], bits: u8| {
-        if bits & 1 != 0 { fill(m, w, 0, 0, hw, hh, 255) }
-        if bits & 2 != 0 { fill(m, w, hw, 0, w, hh, 255) }
-        if bits & 4 != 0 { fill(m, w, 0, hh, hw, h, 255) }
-        if bits & 8 != 0 { fill(m, w, hw, hh, w, h, 255) }
+        if bits & 1 != 0 {
+            fill(m, w, 0, 0, hw, hh, 255)
+        }
+        if bits & 2 != 0 {
+            fill(m, w, hw, 0, w, hh, 255)
+        }
+        if bits & 4 != 0 {
+            fill(m, w, 0, hh, hw, h, 255)
+        }
+        if bits & 8 != 0 {
+            fill(m, w, hw, hh, w, h, 255)
+        }
     };
     match ch {
         '█' => fill(m, w, 0, 0, w, h, 255),
@@ -92,7 +100,11 @@ fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
         '▐' => fill(m, w, hw, 0, w, h, 255),
         '░' | '▒' | '▓' => {
             // A fine dither, like a terminal's shade blocks.
-            let on = match ch { '░' => 1, '▒' => 2, _ => 3 };
+            let on = match ch {
+                '░' => 1,
+                '▒' => 2,
+                _ => 3,
+            };
             for y in 0..h {
                 for x in 0..w {
                     let k = ((x & 1) + 2 * (y & 1)) as u8; // 2x2 Bayer
@@ -130,10 +142,18 @@ fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
             let t = (w / 8).max(1);
             let (x0, x1) = (hw - t / 2, hw - t / 2 + t);
             let (y0, y1) = (hh - t / 2, hh - t / 2 + t);
-            if arms.0 == 1 { fill(m, w, 0, y0, x1, y1, 255) }
-            if arms.1 == 1 { fill(m, w, x0, y0, w, y1, 255) }
-            if arms.2 == 1 { fill(m, w, x0, 0, x1, y1, 255) }
-            if arms.3 == 1 { fill(m, w, x0, y0, x1, h, 255) }
+            if arms.0 == 1 {
+                fill(m, w, 0, y0, x1, y1, 255)
+            }
+            if arms.1 == 1 {
+                fill(m, w, x0, y0, w, y1, 255)
+            }
+            if arms.2 == 1 {
+                fill(m, w, x0, 0, x1, y1, 255)
+            }
+            if arms.3 == 1 {
+                fill(m, w, x0, y0, x1, h, 255)
+            }
         }
         '═' | '║' => {
             let t = (w / 10).max(1);
@@ -158,16 +178,29 @@ fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
                         '╲' => ((px / w as f32) - (py / h as f32)).abs() * (w.min(h) as f32) * 0.9,
                         _ => {
                             // quarter arc joining two arms of the cell's centre lines
-                            let (sx, sy) = match ch { '╭' => (1.0, 1.0), '╮' => (-1.0, 1.0), '╯' => (-1.0, -1.0), _ => (1.0, -1.0) };
+                            let (sx, sy) = match ch {
+                                '╭' => (1.0, 1.0),
+                                '╮' => (-1.0, 1.0),
+                                '╯' => (-1.0, -1.0),
+                                _ => (1.0, -1.0),
+                            };
                             let (ax, ay) = (cx + sx * r, cy + sy * r); // arc centre
                             let (dx, dy) = (px - ax, py - ay);
                             if dx * sx <= 0.0 && dy * sy <= 0.0 {
                                 ((dx * dx + dy * dy).sqrt() - r).abs()
                             } else if dx * sx > 0.0 && dy * sy <= 0.0 {
                                 // straight arm along the cell's centre row
-                                if (py - cy).abs() < t && dy * sy <= -r + t { (py - cy).abs() } else { f32::MAX }
+                                if (py - cy).abs() < t && dy * sy <= -r + t {
+                                    (py - cy).abs()
+                                } else {
+                                    f32::MAX
+                                }
                             } else if dy * sy > 0.0 && dx * sx <= 0.0 {
-                                if (px - cx).abs() < t && dx * sx <= -r + t { (px - cx).abs() } else { f32::MAX }
+                                if (px - cx).abs() < t && dx * sx <= -r + t {
+                                    (px - cx).abs()
+                                } else {
+                                    f32::MAX
+                                }
                             } else {
                                 f32::MAX
                             }

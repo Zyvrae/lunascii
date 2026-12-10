@@ -35,9 +35,7 @@ pub fn hash2(x: i32, y: i32) -> f32 {
 /// Integer hash of three values, in [0, 1).
 #[inline]
 pub fn hash3(a: i32, b: i32, c: i32) -> f32 {
-    let mut h = (a as u32).wrapping_mul(0x27d4_eb2d)
-        ^ (b as u32).wrapping_mul(0x1656_67b1)
-        ^ (c as u32).wrapping_mul(0x2545_f491);
+    let mut h = (a as u32).wrapping_mul(0x27d4_eb2d) ^ (b as u32).wrapping_mul(0x1656_67b1) ^ (c as u32).wrapping_mul(0x2545_f491);
     h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
     h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
     ((h ^ (h >> 16)) as f64 / 4_294_967_296.0) as f32

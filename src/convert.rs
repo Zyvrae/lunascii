@@ -73,6 +73,15 @@ pub fn luma(rgb: [u8; 3]) -> f32 {
     (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32) / 255.0
 }
 
+/// Brightness used for colour clips: half luminance, half value (max
+/// channel), so saturated colours like pure blue still get visible glyphs
+/// (their colour carries the rest).
+#[inline]
+pub fn brightness(rgb: [u8; 3]) -> f32 {
+    let v = rgb[0].max(rgb[1]).max(rgb[2]) as f32 / 255.0;
+    0.5 * luma(rgb) + 0.5 * v
+}
+
 /// Maps a luminance to a ramp level, after stretching [lo, hi] to [0, 1].
 #[inline]
 pub fn level_for(l: f32, lo: f32, hi: f32, levels: usize) -> u8 {
@@ -96,12 +105,14 @@ pub fn glyph_colour(rgb: [u8; 3]) -> [u8; 3] {
 }
 
 /// Luminance bounds holding all but the darkest and brightest 1 % of cells.
-pub fn percentiles(frames: &Frames) -> (f32, f32) {
+pub fn percentiles(frames: &Frames, colour: bool) -> (f32, f32) {
     let mut hist = [0u64; 256];
     let mut total = 0u64;
     for f in &frames.data {
         for p in f.chunks_exact(3) {
-            hist[(luma([p[0], p[1], p[2]]) * 255.0) as usize] += 1;
+            let rgb = [p[0], p[1], p[2]];
+            let l = if colour { brightness(rgb) } else { luma(rgb) };
+            hist[(l * 255.0) as usize] += 1;
             total += 1;
         }
     }
@@ -136,7 +147,7 @@ pub fn encode<W: io::Write>(frames: &Frames, opts: &Options, out: W) -> io::Resu
         colour: opts.colour,
         ramp: opts.ramp.clone(),
     };
-    let (lo, hi) = if opts.normalize { percentiles(frames) } else { (0.0, 1.0) };
+    let (lo, hi) = if opts.normalize { percentiles(frames, opts.colour) } else { (0.0, 1.0) };
     let mut w = ClipWriter::new(out, header.clone(), opts.zstd_level)?;
     let mut levels = vec![0u8; n];
     let mut colours = vec![0u8; n * 3];
@@ -145,7 +156,8 @@ pub fn encode<W: io::Write>(frames: &Frames, opts: &Options, out: W) -> io::Resu
     for f in &frames.data {
         for i in 0..n {
             let rgb = [f[i * 3], f[i * 3 + 1], f[i * 3 + 2]];
-            let lv = level_for(luma(rgb), lo, hi, ramp.len());
+            let l = if opts.colour { brightness(rgb) } else { luma(rgb) };
+            let lv = level_for(l, lo, hi, ramp.len());
             levels[i] = lv;
             let mut c = if lv == 0 { [0, 0, 0] } else { glyph_colour(rgb) };
             // Temporal hysteresis: keep the old colour for small changes.
@@ -223,11 +235,13 @@ fn source_fps(path: &Path) -> Option<f32> {
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
-    s.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|r| {
-        let (a, b) = r.split_once('/').unwrap_or((r, "1"));
-        let v = a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?;
-        (v.is_finite() && v > 0.0).then_some(v)
-    }).next()
+    s.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|r| {
+            let (a, b) = r.split_once('/').unwrap_or((r, "1"));
+            let v = a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?;
+            (v.is_finite() && v > 0.0).then_some(v)
+        })
+        .next()
 }
 
 /// Decodes a video (or GIF) with the system `ffmpeg` CLI: raw RGB frames are
@@ -325,6 +339,15 @@ mod tests {
     }
 
     #[test]
+    fn colour_brightness_keeps_saturated_blue_visible() {
+        assert_eq!(level_for(luma([0, 0, 255]), 0.0, 1.0, 22), 2);
+        assert!(level_for(brightness([0, 0, 255]), 0.0, 1.0, 22) >= 10);
+        assert_eq!(brightness([255, 255, 255]), 1.0);
+        assert_eq!(brightness([0, 0, 0]), 0.0);
+        assert!(brightness([0, 255, 0]) > brightness([255, 0, 0]));
+    }
+
+    #[test]
     fn normalisation_stretches_a_narrow_range() {
         assert_eq!(level_for(0.4, 0.4, 0.6, 11), 0);
         assert_eq!(level_for(0.5, 0.4, 0.6, 11), 5);
@@ -362,7 +385,12 @@ mod tests {
     fn encode_maps_gradient_and_stabilises_colour() {
         let opts = Options { normalize: false, ramp: " .:#".into(), stability: 16, ..Default::default() };
         let mk = |shift: u8| -> Vec<u8> {
-            (0..4u8).flat_map(|i| { let v = (i as u16 * 85) as u8; [v, v.saturating_sub(shift), v] }).collect()
+            (0..4u8)
+                .flat_map(|i| {
+                    let v = (i as u16 * 85) as u8;
+                    [v, v.saturating_sub(shift), v]
+                })
+                .collect()
         };
         let frames = Frames { cols: 4, rows: 1, fps: 10.0, data: vec![mk(0), mk(4)] };
         let mut buf = Vec::new();

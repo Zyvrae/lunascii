@@ -37,7 +37,17 @@ pub struct IntroConfig {
 
 impl Default for IntroConfig {
     fn default() -> Self {
-        IntroConfig { enabled: true, speed: 1.0, rain: 1.2, assemble: 1.8, full: 0.5, sweep: 1.4, hold: 1.0, rescramble: 0.003, still_rescramble: true }
+        IntroConfig {
+            enabled: true,
+            speed: 1.0,
+            rain: 1.2,
+            assemble: 1.8,
+            full: 0.5,
+            sweep: 1.4,
+            hold: 1.0,
+            rescramble: 0.003,
+            still_rescramble: true,
+        }
     }
 }
 
@@ -66,21 +76,31 @@ impl IntroConfig {
     }
     /// Total length in seconds (0 when disabled).
     pub fn length(&self) -> f32 {
-        if self.enabled { self.times()[4] } else { 0.0 }
+        if self.enabled {
+            self.times()[4]
+        } else {
+            0.0
+        }
     }
     pub fn stage_at(&self, t: f32) -> Stage {
         if !self.enabled {
             return Stage::Done;
         }
         let ts = self.times();
-        [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold].into_iter().zip(ts).find(|(_, end)| t < *end).map_or(Stage::Done, |(s, _)| s)
+        [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold]
+            .into_iter()
+            .zip(ts)
+            .find(|(_, end)| t < *end)
+            .map_or(Stage::Done, |(s, _)| s)
     }
-    /// A time in the middle of a stage, for previews.
+    /// A representative time inside a stage, for previews (the sweep is
+    /// shown mid-way through its last, coarse-to-fine pass).
     pub fn middle_of(&self, stage: Stage) -> f32 {
         let ts = self.times();
         let i = [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold].iter().position(|s| *s == stage).unwrap_or(4);
         let start = if i == 0 { 0.0 } else { ts[i - 1] };
-        (start + ts[i]) / 2.0
+        let f = if stage == Stage::Sweep { 0.72 } else { 0.5 };
+        start + (ts[i] - start) * f
     }
 }
 
@@ -99,8 +119,8 @@ pub fn coarsen(fine: &Grid, k: usize, ramp: &[u8]) -> Grid {
                     let w = d[c.g as usize];
                     ink += w;
                     n += 1.0;
-                    for i in 0..3 {
-                        rgb[i] += c.rgb[i] as f32 * w;
+                    for (acc, v) in rgb.iter_mut().zip(c.rgb) {
+                        *acc += v as f32 * w;
                     }
                 }
             }
@@ -141,7 +161,13 @@ pub struct Intro {
 impl Intro {
     /// `ramp` is the set of glyphs coarse blocks may use.
     pub fn new(target: &Grid, ramp: &[u8], cfg: &IntroConfig) -> Intro {
-        let kmax = if target.cols >= 96 && target.rows >= 24 { 4 } else if target.cols >= 24 && target.rows >= 8 { 2 } else { 1 };
+        let kmax = if target.cols >= 96 && target.rows >= 24 {
+            4
+        } else if target.cols >= 24 && target.rows >= 8 {
+            2
+        } else {
+            1
+        };
         let mut levels = Vec::new();
         let mut k = kmax;
         while k > 1 {

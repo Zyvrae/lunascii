@@ -101,7 +101,11 @@ impl Look for Scramble {
             let tick = (now * 20.0).floor() as i32 + li as i32 * 977;
             let char_at = |p: usize, c: usize| {
                 let (gl, x) = &self.placed[p];
-                if c >= *x && c < x + gl.len() { gl[c - x] } else { 0 }
+                if c >= *x && c < x + gl.len() {
+                    gl[c - x]
+                } else {
+                    0
+                }
             };
             for c in s.lo..s.hi.min(cols) {
                 let k = c - s.lo;

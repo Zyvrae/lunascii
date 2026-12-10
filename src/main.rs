@@ -140,13 +140,13 @@ fn options(cfg: &Config, a: &ConvertArgs) -> Result<convert::Options, String> {
         o.colour = false;
     }
     if let Some(f) = a.fps {
-        if !(f > 0.0) {
+        if f.is_nan() || f <= 0.0 {
             return Err("--fps must be positive".into());
         }
         o.fps = f.min(convert::MAX_FPS);
     }
     if let Some(m) = a.max_seconds {
-        if !(m > 0.0) {
+        if m.is_nan() || m <= 0.0 {
             return Err("--max-seconds must be positive".into());
         }
         o.max_secs = m.min(convert::MAX_SECS);
@@ -203,7 +203,9 @@ fn main_inner() -> Result<(), String> {
             do_convert(&input, &out, &o)
         }
         Cmd::Run { what, foreground } => {
-            let what = what.or_else(|| cfg.wallpaper.current.clone()).ok_or("nothing to play yet: try `lunascii set <file>` or `lunascii look matrix`")?;
+            let what = what
+                .or_else(|| cfg.wallpaper.current.clone())
+                .ok_or("nothing to play yet: try `lunascii set <file>` or `lunascii look matrix`")?;
             let spec = Spec::parse(&what)?;
             play(&spec, foreground, cfg)
         }

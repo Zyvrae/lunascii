@@ -70,7 +70,18 @@ impl Look for Starfield {
             let zt = z + SHUTTER;
             let (c1, r1) = (hx.floor() as i32, hy.floor() as i32);
             let (c0, r0) = ((cx + x / zt * f).floor() as i32, (cy + y / zt * f * 0.5).floor() as i32);
-            put(c1, r1, if z > 0.5 { '.' } else if z > 0.25 { '+' } else { '*' }, rgb);
+            put(
+                c1,
+                r1,
+                if z > 0.5 {
+                    '.'
+                } else if z > 0.25 {
+                    '+'
+                } else {
+                    '*'
+                },
+                rgb,
+            );
             if z > 0.5 {
                 continue;
             }
@@ -81,7 +92,15 @@ impl Look for Starfield {
                 let (c, r) = (lerp(c0, c1, s), lerp(r0, r1, s));
                 let dc = lerp(c0, c1, s + 1) - c;
                 let dr = lerp(r0, r1, s + 1) - r;
-                let ch = if dr == 0 { '-' } else if dc == 0 { '|' } else if dc * dr > 0 { '\\' } else { '/' };
+                let ch = if dr == 0 {
+                    '-'
+                } else if dc == 0 {
+                    '|'
+                } else if dc * dr > 0 {
+                    '\\'
+                } else {
+                    '/'
+                };
                 if s < fade {
                     put(c, r, '.', mix([40, 50, 90], rgb, 0.5));
                 } else {

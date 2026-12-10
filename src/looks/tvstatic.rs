@@ -10,7 +10,8 @@ use crate::rng::{hash3 as hash, smooth};
 const RAMP: &str = " .:+░▒▓█";
 const LOOP: f32 = 10.0;
 const BARS: [u8; 7] = [7, 6, 5, 4, 3, 2, 1];
-const BAR_RGB: [[u8; 3]; 7] = [[200, 200, 200], [210, 210, 40], [40, 210, 210], [40, 210, 40], [210, 40, 210], [210, 40, 40], [40, 40, 220]];
+const BAR_RGB: [[u8; 3]; 7] =
+    [[200, 200, 200], [210, 210, 40], [40, 210, 210], [40, 210, 40], [210, 40, 210], [210, 40, 40], [40, 40, 220]];
 const CASTLE: [u8; 7] = [1, 0, 3, 0, 5, 0, 7];
 const BOTTOM: [(f32, u8); 8] = [(0.17, 5), (0.34, 7), (0.51, 3), (0.68, 0), (0.73, 1), (0.78, 0), (0.83, 2), (1.0, 0)];
 const SNOW: [f32; 7] = [0.36, 0.48, 0.6, 0.7, 0.8, 0.9, 0.98];
@@ -64,7 +65,15 @@ fn draw_card(sw: usize, sh: usize) -> Vec<Vec<Card>> {
     for r in 0..sh {
         let Some((a, b)) = span[r] else { continue };
         let up = r < mid;
-        let near = if up { if r > 0 { span[r - 1] } else { None } } else { span.get(r + 1).copied().flatten() };
+        let near = if up {
+            if r > 0 {
+                span[r - 1]
+            } else {
+                None
+            }
+        } else {
+            span.get(r + 1).copied().flatten()
+        };
         let (na, nb) = near.unwrap_or((mc + 1, mc - 1));
         for c in a..=b {
             if (c > a && c < na && c < nb) || (c < b && c > nb && c > na) {
@@ -90,8 +99,8 @@ fn draw_card(sw: usize, sh: usize) -> Vec<Vec<Card>> {
         for c in a + 1..b {
             set(&mut card, mid, c, line('─'));
         }
-        for r in 0..sh {
-            if span[r].is_some() {
+        for (r, s) in span.iter().enumerate() {
+            if s.is_some() {
                 set(&mut card, r, mc, line('│'));
             }
         }

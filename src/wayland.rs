@@ -59,6 +59,8 @@ struct Surf {
     /// Preferred fractional scale in 120ths, when the compositor sends one.
     frac: Option<u32>,
     phys: (u32, u32),
+    /// Bytes per pixel of the buffers: 4 (XRGB8888) or 2 (RGB565).
+    bpp: u32,
     pool: Option<SlotPool>,
     bufs: Vec<Buf>,
     painter: Option<Painter>,
@@ -81,6 +83,15 @@ pub struct App {
     cfg: Config,
     damage: Vec<Rect>,
     error: Option<String>,
+    stats: Option<Stats>,
+}
+
+/// Counters printed every 5 s when LUNASCII_STATS is set.
+struct Stats {
+    since: Instant,
+    frames: u64,
+    cells: u64,
+    skipped: u64,
 }
 
 /// User data for the protocol objects lunascii binds itself.
@@ -131,6 +142,7 @@ pub fn run(spec: Spec, cfg: Config) -> Result<(), String> {
         cfg,
         damage: Vec::new(),
         error: None,
+        stats: std::env::var_os("LUNASCII_STATS").map(|_| Stats { since: Instant::now(), frames: 0, cells: 0, skipped: 0 }),
     };
     let mut ev: EventLoop<App> = EventLoop::try_new().map_err(|e| e.to_string())?;
     WaylandSource::new(conn.clone(), queue).insert(ev.handle()).map_err(|e| e.to_string())?;
@@ -178,6 +190,7 @@ impl App {
             int_scale,
             frac: None,
             phys: (0, 0),
+            bpp: 4,
             pool: None,
             bufs: Vec::new(),
             painter: None,
@@ -207,9 +220,20 @@ impl App {
                 (lw * k as u32, lh * k as u32, k as f32)
             }
         };
-        if (pw, ph) != s.phys || s.pool.is_none() {
+        // Big outputs get RGB565 buffers when allowed: half the memory, and
+        // glyph colours only carry 5 bits a channel anyway.
+        let rgb565_ok = self.shm.formats().contains(&wl_shm::Format::Rgb565);
+        let bpp = match self.cfg.display.pixel_format.as_str() {
+            "rgb565" if rgb565_ok => 2,
+            "xrgb8888" => 4,
+            _ if rgb565_ok && pw as u64 * ph as u64 * 8 > 24 << 20 => 2,
+            _ => 4,
+        };
+        if (pw, ph) != s.phys || bpp != s.bpp || s.pool.is_none() {
             s.phys = (pw, ph);
-            let stride = pw as i32 * 4;
+            s.bpp = bpp;
+            let stride = (pw * bpp) as i32;
+            let format = if bpp == 2 { wl_shm::Format::Rgb565 } else { wl_shm::Format::Xrgb8888 };
             let size = stride as usize * ph as usize;
             let mut pool = match SlotPool::new(size * 2, &self.shm) {
                 Ok(p) => p,
@@ -220,7 +244,7 @@ impl App {
             };
             s.bufs.clear();
             for _ in 0..2 {
-                match pool.create_buffer(pw as i32, ph as i32, stride, wl_shm::Format::Xrgb8888) {
+                match pool.create_buffer(pw as i32, ph as i32, stride, format) {
                     Ok((buffer, _)) => s.bufs.push(Buf { buffer, drawn: Vec::new() }),
                     Err(e) => {
                         self.error = Some(format!("can't create a buffer: {e}"));
@@ -252,6 +276,14 @@ impl App {
             }
         }
         let sc = s.scene.as_ref().unwrap();
+        if self.stats.is_some() {
+            eprintln!(
+                "lunascii: output {lw}x{lh} at scale {scale}, buffers {pw}x{ph} {}, grid {}x{}",
+                if s.bpp == 2 { "RGB565" } else { "XRGB8888" },
+                sc.cols(),
+                sc.rows()
+            );
+        }
         s.painter = Some(Painter::new(pw, ph, sc.cols(), sc.rows(), self.cfg.background()));
         for b in &mut s.bufs {
             b.drawn = vec![Cell::INVALID; sc.cols() * sc.rows()];
@@ -270,14 +302,23 @@ impl App {
             return;
         }
         let Some(b) = s.bufs.iter_mut().find(|b| b.buffer.canvas(pool).is_some()) else {
+            if let Some(st) = &mut self.stats {
+                st.skipped += 1;
+            }
             return; // both buffers are still with the compositor; try next tick
         };
         let bytes = b.buffer.canvas(pool).unwrap();
-        // SAFETY: the shm mapping is page aligned and the buffer a whole number of pixels.
-        let (pre, canvas, _) = unsafe { bytes.align_to_mut::<u32>() };
-        debug_assert!(pre.is_empty());
         self.damage.clear();
-        let n = painter.paint(canvas, s.phys.0 as usize, scene.grid(), &mut b.drawn, &mut self.damage);
+        // SAFETY: the shm mapping is page aligned and the buffer a whole number of pixels.
+        let n = if s.bpp == 2 {
+            let (pre, canvas, _) = unsafe { bytes.align_to_mut::<u16>() };
+            debug_assert!(pre.is_empty());
+            painter.paint(canvas, s.phys.0 as usize, scene.grid(), &mut b.drawn, &mut self.damage)
+        } else {
+            let (pre, canvas, _) = unsafe { bytes.align_to_mut::<u32>() };
+            debug_assert!(pre.is_empty());
+            painter.paint(canvas, s.phys.0 as usize, scene.grid(), &mut b.drawn, &mut self.damage)
+        };
         s.dirty = false;
         if n == 0 {
             return;
@@ -298,6 +339,10 @@ impl App {
         }
         surface.commit();
         s.frame_pending = true;
+        if let Some(st) = &mut self.stats {
+            st.frames += 1;
+            st.cells += n as u64;
+        }
     }
 
     /// Timer tick: draw what can be drawn now and say when to wake next.
@@ -311,6 +356,18 @@ impl App {
                 s.dirty = true; // drawn when the frame callback arrives
             } else {
                 self.update_and_draw(i, qh);
+            }
+        }
+        if let Some(st) = &mut self.stats {
+            let dt = st.since.elapsed().as_secs_f32();
+            if dt >= 5.0 {
+                eprintln!(
+                    "lunascii: {:.1} frames/s, {:.0} cells/frame, {} busy-buffer skips",
+                    st.frames as f32 / dt,
+                    st.cells as f32 / st.frames.max(1) as f32,
+                    st.skipped
+                );
+                *st = Stats { since: Instant::now(), frames: 0, cells: 0, skipped: 0 };
             }
         }
         Duration::from_secs_f32(next.clamp(0.005, 1.0))

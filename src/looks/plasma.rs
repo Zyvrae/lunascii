@@ -44,7 +44,7 @@ impl Look for Plasma {
                 let u = v * GAIN + a / PI;
                 let k = (u - 2.0 * (u / 2.0 + 0.5).floor()).abs();
                 let i = ((k * n as f32) as usize).min(n - 1);
-                let rgb = hsv(0.55 + v * 0.09 + a / (2.0 * PI), 0.72, 0.35 + 0.65 * k);
+                let rgb = hsv(0.55 + v * 0.09 + a / (2.0 * PI), 0.62, 0.6 + 0.4 * k);
                 grid.cells[r * cols + c] = Cell::new(self.ramp[i], rgb);
             }
         }

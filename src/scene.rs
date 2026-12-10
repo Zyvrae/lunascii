@@ -109,7 +109,13 @@ impl Scene {
             return 1.0 / 30.0;
         }
         match &self.content {
-            _ if self.still => if self.still_rate > 0.0 { RESCRAMBLE_SLOT } else { 1.0 },
+            _ if self.still => {
+                if self.still_rate > 0.0 {
+                    RESCRAMBLE_SLOT
+                } else {
+                    1.0
+                }
+            }
             Content::Clip { clip, .. } => 1.0 / clip.header.fps,
             Content::Look(l) => 1.0 / l.fps(),
         }

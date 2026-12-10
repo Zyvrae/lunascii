@@ -54,6 +54,12 @@ pub fn render(spec: &Spec, cfg: &Config, o: &PreviewOptions) -> Result<image::Rg
 }
 
 pub fn write(spec: &Spec, cfg: &Config, o: &PreviewOptions, out: &Path) -> Result<(), String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
     let img = render(spec, cfg, o)?;
-    img.save(out).map_err(|e| format!("{}: {e}", out.display()))
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", out.display());
+    let file = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| err(&e))?);
+    PngEncoder::new_with_quality(file, CompressionType::Best, FilterType::Adaptive)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+        .map_err(|e| err(&e))
 }

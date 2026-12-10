@@ -36,10 +36,17 @@ impl Default for LookOptions {
     fn default() -> Self {
         LookOptions {
             text: "lunascii".into(),
-            phrases: ["hello, world", "decoding the signal", "nothing is lost", "see you on the other side", "convert once, play forever", "all is ascii"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            phrases: [
+                "hello, world",
+                "decoding the signal",
+                "nothing is lost",
+                "see you on the other side",
+                "convert once, play forever",
+                "all is ascii",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         }
     }
 }

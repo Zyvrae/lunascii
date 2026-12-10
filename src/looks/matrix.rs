@@ -119,21 +119,32 @@ impl MatrixRain {
                     } else if f < 0.5 {
                         (&self.body, [0, 215, 70])
                     } else {
-                        let i = if f < 0.7 { 0 } else if f < 0.86 { 1 } else { 2 };
+                        let i = if f < 0.7 {
+                            0
+                        } else if f < 0.86 {
+                            1
+                        } else {
+                            2
+                        };
                         (&self.thin[i], [[0, 170, 55], [0, 130, 45], [0, 95, 35]][i])
                     };
                 } else {
                     if f > 0.7 && hash(c as i32, r, k * 31 + 7) < (f - 0.7) * 2.0 {
                         continue;
                     }
-                    let i = if d == 0 { 0 } else if f < 0.45 { 1 } else if f < 0.8 { 2 } else { 3 };
+                    let i = if d == 0 {
+                        0
+                    } else if f < 0.45 {
+                        1
+                    } else if f < 0.8 {
+                        2
+                    } else {
+                        3
+                    };
                     (set, rgb) = (&self.far_sets[i], [[60, 170, 90], [0, 120, 45], [0, 95, 38], [0, 70, 30]][i]);
                 }
-                let when = if d == 0 {
-                    tick
-                } else {
-                    ((t + hash(c as i32, r, 5) * 9.0) * (0.4 + hash(c as i32, r, 6) * 1.6)).floor() as i32
-                };
+                let when =
+                    if d == 0 { tick } else { ((t + hash(c as i32, r, 5) * 9.0) * (0.4 + hash(c as i32, r, 6) * 1.6)).floor() as i32 };
                 let gi = (hash(c as i32, r, when) * set.len() as f32) as usize;
                 grid.cells[c + r as usize * cols] = Cell::new(set[gi.min(set.len() - 1)], rgb);
             }

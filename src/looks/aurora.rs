@@ -61,7 +61,21 @@ impl Aurora {
                         continue;
                     }
                     let (left, right) = (c == x - half + 1, c == x + half);
-                    let ch = if left { if k & 1 == 1 { '▟' } else { '▗' } } else if right { if k & 1 == 1 { '▙' } else { '▖' } } else { '█' };
+                    let ch = if left {
+                        if k & 1 == 1 {
+                            '▟'
+                        } else {
+                            '▗'
+                        }
+                    } else if right {
+                        if k & 1 == 1 {
+                            '▙'
+                        } else {
+                            '▖'
+                        }
+                    } else {
+                        '█'
+                    };
                     land[c as usize + r as usize * cols] = Some(g(ch));
                 }
             }
@@ -116,7 +130,7 @@ impl Look for Aurora {
                 if b > 0.0 {
                     let i = (1 + (b * 5.0) as usize).min(self.ramp.len() - 1);
                     let col = mix(HEM_COLOUR, TOP_COLOUR, self.lift[k]);
-                    Cell::new(self.ramp[i], mix([20, 60, 50], col, 0.45 + b))
+                    Cell::new(self.ramp[i], mix([40, 110, 90], col, (0.6 + b).min(1.0)))
                 } else {
                     Cell::BLANK
                 }
