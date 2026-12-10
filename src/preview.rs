@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::grid::Cell;
-use crate::intro::Stage;
+use crate::intro::Kind;
 use crate::render::Painter;
 use crate::scene::{Scene, Spec};
 use std::path::Path;
@@ -12,8 +12,8 @@ pub struct PreviewOptions {
     pub height: u32,
     /// Content frame to show (after the intro).
     pub frame: u32,
-    /// Show the middle of an intro stage instead of a content frame.
-    pub stage: Option<Stage>,
+    /// Show an intro, this far through (0..1), instead of a content frame.
+    pub intro: Option<(Kind, f32)>,
     /// Show the timeline at this many seconds since start (intro included).
     pub time: Option<f32>,
 }
@@ -21,16 +21,16 @@ pub struct PreviewOptions {
 /// Renders one frame and returns it as RGB pixels.
 pub fn render(spec: &Spec, cfg: &Config, o: &PreviewOptions) -> Result<image::RgbImage, String> {
     let mut cfg = cfg.clone();
-    let want_intro = o.stage.is_some() || o.time.is_some();
-    cfg.intro.enabled = cfg.intro.enabled && want_intro;
-    if o.stage.is_some() {
+    cfg.intro.enabled = cfg.intro.enabled && o.time.is_some();
+    if let Some((k, _)) = o.intro {
         cfg.intro.enabled = true;
+        cfg.intro.style = k.name().into();
     }
     let cols = (o.width / cfg.display.cell_width.max(2)).max(4) as usize;
     let rows = (o.height / cfg.display.cell_height.max(2)).max(2) as usize;
     let mut scene = Scene::new(spec, cols, rows, &cfg).map_err(|e| e.to_string())?;
-    let target = match (o.stage, o.time) {
-        (Some(s), _) => cfg.intro.middle_of(s),
+    let target = match (o.intro, o.time) {
+        (Some((_, at)), _) => at * scene.intro_length() * 0.9999,
         (None, Some(t)) => t,
         // A content frame: step at the content's own rate.
         (None, None) => scene.intro_length() + o.frame as f32 * scene.interval(scene.intro_length() + 1e-3),
@@ -43,6 +43,7 @@ pub fn render(spec: &Spec, cfg: &Config, o: &PreviewOptions) -> Result<image::Rg
     }
     scene.update(target).map_err(|e| e.to_string())?;
     let mut painter = Painter::new(o.width, o.height, scene.cols(), scene.rows(), cfg.background());
+    painter.tone = cfg.tone();
     let mut canvas = vec![0u32; (o.width * o.height) as usize];
     let mut drawn = vec![Cell::INVALID; scene.cols() * scene.rows()];
     painter.paint(&mut canvas, o.width as usize, scene.grid(), &mut drawn, &mut Vec::new());

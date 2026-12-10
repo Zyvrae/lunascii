@@ -15,6 +15,59 @@ pub struct Painter {
     ch: u32,
     atlases: Vec<(u8, Atlas)>,
     pub bg: [u8; 3],
+    /// Colour grading applied to every glyph as it is drawn.
+    pub tone: Tone,
+}
+
+/// Brightness, contrast and saturation, applied at draw time so they can be
+/// changed without reconverting. `mono` draws every glyph in one colour,
+/// shaded by the glyph's own brightness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub mono: Option<[u8; 3]>,
+}
+
+impl Default for Tone {
+    fn default() -> Self {
+        Tone { brightness: 1.0, contrast: 1.0, saturation: 1.0, mono: None }
+    }
+}
+
+impl Tone {
+    pub fn is_identity(&self) -> bool {
+        *self == Tone::default()
+    }
+
+    /// The colour a cell background `c` is drawn in: graded like glyphs but
+    /// without the contrast stretch, which would crush dark tints to black.
+    pub fn apply_bg(&self, c: [u8; 3]) -> [u8; 3] {
+        Tone { contrast: 1.0, ..*self }.apply(c)
+    }
+
+    /// The colour a glyph of colour `c` is drawn in.
+    pub fn apply(&self, c: [u8; 3]) -> [u8; 3] {
+        if self.is_identity() {
+            return c;
+        }
+        let f = |x: u8| x as f32 / 255.0;
+        let (mut r, mut g, mut b) = (f(c[0]), f(c[1]), f(c[2]));
+        if let Some(m) = self.mono {
+            let v = r.max(g).max(b);
+            let k = 0.35 + 0.65 * v;
+            (r, g, b) = (f(m[0]) * k, f(m[1]) * k, f(m[2]) * k);
+        } else {
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let s = self.saturation;
+            (r, g, b) = (l + (r - l) * s, l + (g - l) * s, l + (b - l) * s);
+        }
+        let k = self.contrast;
+        let bri = self.brightness;
+        let out = |x: f32| ((((x - 0.5) * k + 0.5) * bri).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        [out(r), out(g), out(b)]
+    }
 }
 
 /// A pixel format the painter can write.
@@ -46,7 +99,7 @@ impl Painter {
         let ys = (0..=rows).map(|r| (r as u64 * height as u64 / rows as u64) as u32).collect();
         let cw = (width / cols as u32).max(1);
         let ch = (height / rows as u32).max(1);
-        Painter { cols, rows, xs, ys, cw, ch, atlases: Vec::new(), bg }
+        Painter { cols, rows, xs, ys, cw, ch, atlases: Vec::new(), bg, tone: Tone::default() }
     }
 
     fn atlas(&mut self, k: u8) -> usize {
@@ -83,7 +136,9 @@ impl Painter {
                 let atlas = &mut self.atlases[ai].1;
                 let (aw, ah) = (atlas.w, atlas.h);
                 let mask = atlas.mask(cell.g);
-                draw_cell(canvas, stride, [x0, y0, x1, y1], mask, aw, ah, cell.rgb, bg);
+                let fg = self.tone.apply(cell.rgb);
+                let cbg = if cell.bg == [0, 0, 0] { bg } else { self.tone.apply_bg(cell.bg) };
+                draw_cell(canvas, stride, [x0, y0, x1, y1], mask, aw, ah, fg, cbg);
                 count += 1;
                 let rect = [x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32];
                 match damage.last_mut() {
@@ -170,6 +225,24 @@ mod tests {
         }
         p.paint(&mut canvas, w as usize, &grid, &mut vec![Cell::INVALID; 3], &mut Vec::new());
         assert!(canvas.iter().all(|&px| px == 0xff090909));
+    }
+
+    #[test]
+    fn tone_grades_colours() {
+        let id = Tone::default();
+        assert_eq!(id.apply([10, 200, 30]), [10, 200, 30]);
+        let sat = Tone { saturation: 1.5, ..id };
+        let c = sat.apply([100, 150, 100]);
+        assert!(c[1] > 150 && c[0] < 100, "{c:?}");
+        let grey = Tone { saturation: 0.0, ..id }.apply([200, 50, 50]);
+        assert!(grey[0] == grey[1] && grey[1] == grey[2]);
+        let bright = Tone { brightness: 1.2, ..id }.apply([100, 100, 100]);
+        assert_eq!(bright, [120, 120, 120]);
+        let con = Tone { contrast: 2.0, ..id };
+        assert!(con.apply([200, 200, 200])[0] > 200 && con.apply([60, 60, 60])[0] < 60);
+        let mono = Tone { mono: Some([200, 100, 0]), ..id };
+        assert_eq!(mono.apply([255, 0, 0]), [200, 100, 0]);
+        assert!(mono.apply([40, 40, 40])[0] < 200);
     }
 
     #[test]

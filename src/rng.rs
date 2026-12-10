@@ -96,6 +96,14 @@ pub fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
 }
 
+/// 4x4 Bayer threshold for cell (x, y), in (0, 1): an ordered-dither offset
+/// that breaks flat areas into a fine, stable pattern instead of bands.
+#[inline]
+pub fn bayer(x: usize, y: usize) -> f32 {
+    const M: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    (M[(y & 3) * 4 + (x & 3)] as f32 + 0.5) / 16.0
+}
+
 /// Linear blend of two colours.
 pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -115,6 +123,15 @@ mod tests {
             assert_eq!(x, b.next_f32());
             assert!((0.0..1.0).contains(&x));
         }
+    }
+    #[test]
+    fn bayer_covers_its_range_evenly() {
+        let mut v: Vec<f32> = (0..16).map(|i| bayer(i % 4, i / 4)).collect();
+        v.sort_by(f32::total_cmp);
+        for (i, x) in v.iter().enumerate() {
+            assert!((x - (i as f32 + 0.5) / 16.0).abs() < 1e-6);
+        }
+        assert_eq!(bayer(1, 2), bayer(5, 6));
     }
     #[test]
     fn noise_in_range() {

@@ -4,7 +4,7 @@
 use super::Look;
 use crate::glyphs::indices;
 use crate::grid::{Cell, Grid};
-use crate::rng::hsv;
+use crate::rng::{bayer, hsv};
 use std::f32::consts::PI;
 
 const RAMP: &str = ".,-~:;=+*#%@";
@@ -43,8 +43,8 @@ impl Look for Plasma {
                 v += (((x - cx).hypot(y - cy)) * 0.17 - 5.0 * a).sin();
                 let u = v * GAIN + a / PI;
                 let k = (u - 2.0 * (u / 2.0 + 0.5).floor()).abs();
-                let i = ((k * n as f32) as usize).min(n - 1);
-                let rgb = hsv(0.55 + v * 0.09 + a / (2.0 * PI), 0.62, 0.6 + 0.4 * k);
+                let i = ((k * n as f32 + (bayer(c, r) - 0.5) * 0.9).max(0.0) as usize).min(n - 1);
+                let rgb = hsv(0.55 + v * 0.09 + a / (2.0 * PI), 0.72, 0.72 + 0.28 * k);
                 grid.cells[r * cols + c] = Cell::new(self.ramp[i], rgb);
             }
         }

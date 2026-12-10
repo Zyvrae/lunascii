@@ -4,10 +4,10 @@
 //! into an 8-bit coverage mask.
 
 use crate::glyphs;
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale};
 use std::sync::OnceLock;
 
-pub static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+pub static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 
 pub fn font() -> &'static FontRef<'static> {
     static F: OnceLock<FontRef<'static>> = OnceLock::new();
@@ -33,6 +33,25 @@ impl Atlas {
     }
 }
 
+/// Font metrics in em: the highest top and lowest bottom over the glyphs
+/// lunascii draws, and the advance width.
+fn metrics() -> (f32, f32, f32) {
+    static M: OnceLock<(f32, f32, f32)> = OnceLock::new();
+    *M.get_or_init(|| {
+        let f = font();
+        let em = f.units_per_em().unwrap_or(1000.0);
+        let (mut top, mut bottom) = (0.0f32, 0.0f32);
+        for c in ' '..='~' {
+            if let Some(b) = f.outline(f.glyph_id(c)).map(|o| o.bounds) {
+                // Unscaled outlines are y-up.
+                top = top.max(b.max.y);
+                bottom = bottom.min(b.min.y);
+            }
+        }
+        (top / em, bottom / em, f.h_advance_unscaled(f.glyph_id('M')) / em)
+    })
+}
+
 /// Rasterises one character into a w×h coverage mask.
 pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
     let mut m = vec![0u8; (w * h) as usize];
@@ -44,14 +63,16 @@ pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
     }
     let font = font();
     let id = font.glyph_id(ch);
-    let adv = font.h_advance_unscaled(font.glyph_id('M'));
-    let height = font.height_unscaled();
-    // The largest size at which the advance fits the width and the line the height.
-    let px = (h as f32).min(w as f32 * height / adv);
-    let scale = PxScale::from(px);
-    let sf = font.as_scaled(scale);
-    let ox = (w as f32 - sf.h_advance(font.glyph_id('M'))) / 2.0;
-    let baseline = (h as f32 - (sf.ascent() - sf.descent())) / 2.0 + sf.ascent();
+    let (top, bottom, adv) = metrics();
+    // Fill the cell: the advance spans the width and the band from the
+    // tallest glyph's top to the deepest descender spans the height. Glyphs
+    // come out a little narrower than tall, as in a terminal, but bigger and
+    // bolder than a font sized to its full line height.
+    let sy = h as f32 * 0.96 / (top - bottom);
+    let sx = (w as f32 / adv).min(sy * 1.15);
+    let scale = PxScale { x: sx * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0), y: sy * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0) };
+    let ox = (w as f32 - adv * sx) / 2.0;
+    let baseline = (h as f32 - (top - bottom) * sy) / 2.0 + top * sy;
     let glyph = id.with_scale_and_position(scale, ab_glyph::point(ox, baseline));
     if let Some(og) = font.outline_glyph(glyph) {
         let b = og.px_bounds();

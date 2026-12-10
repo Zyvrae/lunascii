@@ -68,6 +68,8 @@ struct Surf {
     t0: Instant,
     frame_pending: bool,
     dirty: bool,
+    /// The scene is static and its last frame is on screen: no more ticks.
+    settled: bool,
 }
 
 pub struct App {
@@ -83,6 +85,8 @@ pub struct App {
     cfg: Config,
     damage: Vec<Rect>,
     error: Option<String>,
+    /// The timer is in its long sleep (every surface settled).
+    sleeping: bool,
     stats: Option<Stats>,
 }
 
@@ -142,21 +146,33 @@ pub fn run(spec: Spec, cfg: Config) -> Result<(), String> {
         cfg,
         damage: Vec::new(),
         error: None,
+        sleeping: false,
         stats: std::env::var_os("LUNASCII_STATS").map(|_| Stats { since: Instant::now(), frames: 0, cells: 0, skipped: 0 }),
     };
     let mut ev: EventLoop<App> = EventLoop::try_new().map_err(|e| e.to_string())?;
     WaylandSource::new(conn.clone(), queue).insert(ev.handle()).map_err(|e| e.to_string())?;
-    let tqh = qh.clone();
-    ev.handle()
-        .insert_source(Timer::immediate(), move |_, _, app: &mut App| {
-            let next = app.tick(&tqh);
-            TimeoutAction::ToDuration(next)
-        })
-        .map_err(|e| e.to_string())?;
+    let start_timer = |ev: &EventLoop<App>| {
+        let tqh = qh.clone();
+        ev.handle()
+            .insert_source(Timer::immediate(), move |_, _, app: &mut App| {
+                let next = app.tick(&tqh);
+                app.sleeping = next.as_secs() >= 60;
+                TimeoutAction::ToDuration(next)
+            })
+            .map_err(|e| e.to_string())
+    };
+    let mut timer = start_timer(&ev)?;
     loop {
         ev.dispatch(None, &mut app).map_err(|e| e.to_string())?;
         if let Some(e) = app.error.take() {
             return Err(e);
+        }
+        // A surface came back to life (new output, rescale) while the timer
+        // was in its long sleep: restart it now.
+        if app.sleeping && app.surfs.iter().any(|s| !s.settled) {
+            ev.handle().remove(timer);
+            timer = start_timer(&ev)?;
+            app.sleeping = false;
         }
     }
 }
@@ -197,6 +213,7 @@ impl App {
             scene: None,
             t0: Instant::now(),
             frame_pending: false,
+            settled: false,
             dirty: true,
         });
     }
@@ -284,11 +301,14 @@ impl App {
                 sc.rows()
             );
         }
-        s.painter = Some(Painter::new(pw, ph, sc.cols(), sc.rows(), self.cfg.background()));
+        let mut painter = Painter::new(pw, ph, sc.cols(), sc.rows(), self.cfg.background());
+        painter.tone = self.cfg.tone();
+        s.painter = Some(painter);
         for b in &mut s.bufs {
             b.drawn = vec![Cell::INVALID; sc.cols() * sc.rows()];
         }
         s.dirty = true;
+        s.settled = false;
         if !s.frame_pending {
             self.update_and_draw(i, qh);
         }
@@ -305,6 +325,7 @@ impl App {
             if let Some(st) = &mut self.stats {
                 st.skipped += 1;
             }
+            s.dirty = true;
             return; // both buffers are still with the compositor; try next tick
         };
         let bytes = b.buffer.canvas(pool).unwrap();
@@ -351,7 +372,14 @@ impl App {
         for i in 0..self.surfs.len() {
             let s = &mut self.surfs[i];
             let Some(scene) = &s.scene else { continue };
-            next = next.min(scene.interval(s.t0.elapsed().as_secs_f32()));
+            let t = s.t0.elapsed().as_secs_f32();
+            if scene.is_static(t) && !s.dirty && s.settled {
+                continue; // nothing left to draw: sleep
+            }
+            next = next.min(scene.interval(t));
+            if scene.is_static(t) {
+                s.settled = true; // this tick draws the last change
+            }
             if s.frame_pending {
                 s.dirty = true; // drawn when the frame callback arrives
             } else {
@@ -370,7 +398,8 @@ impl App {
                 *st = Stats { since: Instant::now(), frames: 0, cells: 0, skipped: 0 };
             }
         }
-        Duration::from_secs_f32(next.clamp(0.005, 1.0))
+        // Settled surfaces need no ticks; wake rarely just to notice new outputs' scenes.
+        Duration::from_secs_f32(if next >= 1.0 && self.surfs.iter().all(|s| s.settled) { 3600.0 } else { next.clamp(0.005, 1.0) })
     }
 }
 

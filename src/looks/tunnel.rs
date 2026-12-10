@@ -5,7 +5,7 @@
 use super::Look;
 use crate::glyphs::indices;
 use crate::grid::{Cell, Grid};
-use crate::rng::mix;
+use crate::rng::{bayer, mix};
 use std::f64::consts::{SQRT_2, TAU};
 
 const RAMP: &str = " .,:;-=+*#%@";
@@ -102,11 +102,11 @@ impl Look for Tunnel {
                 let gu = GAP.min((z * AROUND) / (4.0 * std::f64::consts::PI * f));
                 let gv = GAP.min((z * z * ALONG) / f);
                 let mortar = 1.0 - (1.0 - pulse(u, wu, gu)) * (1.0 - pulse(v, wv, gv));
-                let b = ((DIM + (1.0 - DIM) * light) * (1.0 - mortar) + MORTAR * mortar) * self.l[k] * 1.25;
+                let b = ((DIM + (1.0 - DIM) * light) * (1.0 - mortar) + MORTAR * mortar) * self.l[k] * 1.5;
                 let bb = b.max(0.0).powf(0.8);
-                let i = ((bb * top as f64).round() as usize).min(top);
+                let i = ((bb * top as f64 + (bayer(c, r) as f64 - 0.5) * 0.9).round().max(0.0) as usize).min(top);
                 // Cool light tiles, the dark ones a little warmer.
-                let rgb = mix([50, 95, 170], [170, 240, 255], bb as f32);
+                let rgb = mix([70, 120, 210], [190, 245, 255], bb as f32);
                 let rgb = mix(rgb, [255, 190, 120], (1.0 - light as f32) * 0.25);
                 grid.cells[r * cols + c] = Cell::new(self.ramp[i], rgb);
             }

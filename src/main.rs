@@ -1,23 +1,10 @@
 //! lunascii: turn any video or photo into a live ASCII wallpaper.
 
-mod atlas;
-mod clip;
-mod config;
-mod convert;
-mod daemon;
-mod glyphs;
-mod grid;
-mod intro;
-mod looks;
-mod preview;
-mod render;
-mod rng;
-mod scene;
-mod wayland;
 
 use clap::{Args, Parser, Subcommand};
-use config::Config;
-use scene::Spec;
+use lunascii::config::{self, Config};
+use lunascii::scene::Spec;
+use lunascii::{convert, daemon, glyphs, intro, looks, preview, wayland};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -74,9 +61,12 @@ enum Cmd {
         /// Content frame to render (counted after the intro)
         #[arg(long, default_value_t = 0)]
         frame: u32,
-        /// Render the middle of an intro stage: rain, assemble, full, sweep, hold
+        /// Render an intro: rain, bloom, scanline, decode, dissolve, cascade
         #[arg(long)]
-        stage: Option<String>,
+        intro: Option<String>,
+        /// How far into the intro to render, 0 to 1
+        #[arg(long, default_value_t = 0.5)]
+        at: f32,
         /// Render the timeline at this many seconds since start (intro included)
         #[arg(long)]
         time: Option<f32>,
@@ -112,6 +102,9 @@ struct ConvertArgs {
     /// Don't stretch the clip's brightness range over the ramp
     #[arg(long)]
     no_normalize: bool,
+    /// Ordered-dither strength in ramp levels (default 0.6, 0 = off)
+    #[arg(long)]
+    dither: Option<f32>,
 }
 
 fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
@@ -126,6 +119,9 @@ fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
 
 fn options(cfg: &Config, a: &ConvertArgs) -> Result<convert::Options, String> {
     let mut o = cfg.convert.options();
+    if let Some(r) = glyphs::preset(&o.ramp) {
+        o.ramp = r.into();
+    }
     if let Some(c) = &a.cell {
         (o.cell_w, o.cell_h) = parse_wxh(c)?;
     }
@@ -133,7 +129,7 @@ fn options(cfg: &Config, a: &ConvertArgs) -> Result<convert::Options, String> {
         (o.target_w, o.target_h) = parse_wxh(s)?;
     }
     if let Some(r) = &a.ramp {
-        o.ramp = r.clone();
+        o.ramp = glyphs::preset(r).map_or_else(|| r.clone(), String::from);
     }
     glyphs::parse_ramp(&o.ramp)?;
     if a.mono {
@@ -153,6 +149,12 @@ fn options(cfg: &Config, a: &ConvertArgs) -> Result<convert::Options, String> {
     }
     if a.no_normalize {
         o.normalize = false;
+    }
+    if let Some(d) = a.dither {
+        if !(0.0..=2.0).contains(&d) {
+            return Err("--dither must be between 0 and 2".into());
+        }
+        o.dither = d;
     }
     Ok(o)
 }
@@ -243,21 +245,19 @@ fn main_inner() -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Preview { what, frame, stage, time, output, width, height } => {
+        Cmd::Preview { what, frame, intro, at, time, output, width, height } => {
             let spec = Spec::parse(&what)?;
-            let stage = match stage.as_deref() {
+            let intro = match intro.as_deref() {
                 None => None,
-                Some("rain") => Some(intro::Stage::Rain),
-                Some("assemble") => Some(intro::Stage::Assemble),
-                Some("full") => Some(intro::Stage::Full),
-                Some("sweep") => Some(intro::Stage::Sweep),
-                Some("hold") => Some(intro::Stage::Hold),
-                Some(s) => return Err(format!("unknown stage {s:?} (rain, assemble, full, sweep, hold)")),
+                Some(s) => Some(intro::Kind::parse(s).ok_or_else(|| format!("unknown intro {s:?} ({})", intro::KINDS.join(", ")))?),
             };
+            if !(0.0..=1.0).contains(&at) {
+                return Err("--at must be between 0 and 1".into());
+            }
             if width < 16 || height < 16 || width > 16384 || height > 16384 {
                 return Err("preview size must be between 16 and 16384 pixels".into());
             }
-            let o = preview::PreviewOptions { width, height, frame, stage, time };
+            let o = preview::PreviewOptions { width, height, frame, intro: intro.map(|k| (k, at)), time };
             preview::write(&spec, &cfg, &o, &output)?;
             eprintln!("wrote {}", output.display());
             Ok(())

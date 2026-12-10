@@ -2,9 +2,9 @@
 
 use crate::clip::Clip;
 use crate::config::Config;
-use crate::glyphs::{indices, DEFAULT_RAMP};
+use crate::glyphs::{self, indices, DEFAULT_RAMP};
 use crate::grid::Grid;
-use crate::intro::{rescramble, Intro, RESCRAMBLE_SLOT, SCRAMBLE};
+use crate::intro::{rescramble, session_seed, Intro, RESCRAMBLE_SLOT, SCRAMBLE};
 use crate::looks::{self, Look};
 use std::path::{Path, PathBuf};
 
@@ -36,7 +36,7 @@ impl Spec {
 }
 
 enum Content {
-    Clip { clip: Clip, mono: [u8; 3] },
+    Clip { clip: Box<Clip>, mono: [u8; 3], tint: f32 },
     Look(Box<dyn Look>),
 }
 
@@ -57,13 +57,20 @@ impl Scene {
         let (content, mut grid, ramp) = match spec {
             Spec::Clip(p) => {
                 let mut clip = Clip::open(p)?;
+                if !cfg.display.charset.trim().is_empty() {
+                    match glyphs::charset(&cfg.display.charset) {
+                        Ok(gl) => clip.use_glyphs(&gl),
+                        Err(e) => eprintln!("lunascii: display.charset: {e}; using the clip's own"),
+                    }
+                }
                 let (c, r) = (clip.header.cols as usize, clip.header.rows as usize);
                 let mut g = Grid::new(c, r);
                 clip.seek(0)?;
                 let mono = cfg.foreground();
-                clip.to_grid(&mut g, mono);
+                let tint = cfg.tint();
+                clip.to_grid(&mut g, mono, tint);
                 let ramp = clip.ramp_glyphs.clone();
-                (Content::Clip { clip, mono }, g, ramp)
+                (Content::Clip { clip: Box::new(clip), mono, tint }, g, ramp)
             }
             Spec::Look(name) => {
                 let mut look = looks::make(name, cols.max(4), rows.max(2), &cfg.look.options()).expect("canonical look");
@@ -74,7 +81,7 @@ impl Scene {
         };
         let still = matches!(&content, Content::Clip { clip, .. } if clip.frames() == 1);
         let first = grid.clone();
-        let intro = cfg.intro.enabled.then(|| Intro::new(&first, &ramp, &cfg.intro));
+        let intro = cfg.intro.kind(session_seed()).map(|k| Intro::new(&first, &ramp, &cfg.intro, k));
         if intro.is_some() {
             grid.clear();
         }
@@ -101,6 +108,12 @@ impl Scene {
     }
     pub fn intro_length(&self) -> f32 {
         self.intro_len
+    }
+
+    /// True once nothing will change any more: a still picture after the
+    /// intro with idle flicker off.
+    pub fn is_static(&self, t: f32) -> bool {
+        self.still && self.still_rate <= 0.0 && t >= self.intro_len && self.intro.is_none()
     }
 
     /// Seconds between updates worth drawing at time `t`.
@@ -132,14 +145,14 @@ impl Scene {
         }
         let tc = (t - self.intro_len).max(0.0);
         match &mut self.content {
-            Content::Clip { clip, mono } => {
+            Content::Clip { clip, mono, tint } => {
                 if self.still {
                     self.grid.cells.copy_from_slice(&self.first.cells);
                     rescramble(&mut self.grid, t, self.still_rate, &self.scramble);
                 } else {
                     let i = (tc * clip.header.fps).floor() as u64 % clip.frames() as u64;
                     clip.seek(i as u32)?;
-                    clip.to_grid(&mut self.grid, *mono);
+                    clip.to_grid(&mut self.grid, *mono, *tint);
                 }
             }
             Content::Look(l) => l.update(tc, &mut self.grid),

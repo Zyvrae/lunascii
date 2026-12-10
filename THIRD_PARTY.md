@@ -35,7 +35,7 @@ SOFTWARE.
 
 ## JetBrains Mono — bundled font
 
-`assets/fonts/JetBrainsMono-Regular.ttf` is JetBrains Mono v2.304
+`assets/fonts/JetBrainsMono-Bold.ttf` is JetBrains Mono v2.304
 (<https://github.com/JetBrains/JetBrainsMono>), embedded in the binary and
 used to rasterise the glyph atlas. It is licensed under the SIL Open Font
 License 1.1; the full licence is in `assets/fonts/OFL.txt`:

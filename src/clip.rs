@@ -3,19 +3,24 @@
 //! ```text
 //! header (little endian)
 //!   magic      "LUNA"
-//!   version    u8   = 1
+//!   version    u8   = 2 (1 is still read)
 //!   flags      u8   bit 0: colour
 //!   cols, rows u16, u16
 //!   fps        f32
 //!   frames     u32
 //!   ramp       u16 byte length + UTF-8 (darkest .. brightest)
+//!   edges      u16 byte length + UTF-8 (v2 only): outline glyphs
 //! then per frame
 //!   length     u32
 //!   data       zstd frame
 //! ```
 //!
-//! A frame decompresses to planes of `cols*rows` bytes: the ramp level of each
-//! cell, then (colour clips only) its red, green and blue. Each frame is stored
+//! A frame decompresses to planes of `cols*rows` bytes: the glyph of each
+//! cell, then (colour clips only) its red, green and blue. A glyph byte below
+//! the ramp's length is a density level; `ramp length + k` is edge glyph k,
+//! drawn along outlines. In v2 the colour is the source colour (players lift
+//! it for the glyph and darken it for the cell background); in v1 it was the
+//! glyph colour already. Each frame is stored
 //! XOR'd against the previous one (frame 0 against zeros), so unchanged cells
 //! are runs of zeros that zstd squeezes to almost nothing. Playback decodes one
 //! frame at a time into a single reusable buffer.
@@ -26,7 +31,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"LUNA";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 const FLAG_COLOUR: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,9 +42,16 @@ pub struct Header {
     pub frames: u32,
     pub colour: bool,
     pub ramp: String,
+    /// Outline glyphs (v2); empty for none.
+    pub edges: String,
+    /// Clip format version the header was read from (written: always 2).
+    pub version: u8,
 }
 
 impl Header {
+    pub fn new(cols: u16, rows: u16, fps: f32, frames: u32, colour: bool, ramp: &str, edges: &str) -> Header {
+        Header { cols, rows, fps, frames, colour, ramp: ramp.into(), edges: edges.into(), version: VERSION }
+    }
     pub fn cells(&self) -> usize {
         self.cols as usize * self.rows as usize
     }
@@ -78,6 +90,9 @@ impl<W: Write> ClipWriter<W> {
         out.write_all(&header.frames.to_le_bytes())?;
         out.write_all(&(ramp.len() as u16).to_le_bytes())?;
         out.write_all(ramp)?;
+        let edges = header.edges.as_bytes();
+        out.write_all(&(edges.len() as u16).to_le_bytes())?;
+        out.write_all(edges)?;
         let n = header.frame_bytes();
         Ok(ClipWriter { out, header, prev: vec![0; n], delta: vec![0; n], level, written: 0 })
     }
@@ -138,8 +153,10 @@ pub struct Clip {
     pub header: Header,
     data: Vec<u8>,
     offsets: Vec<(u32, u32)>,
-    /// Glyph-table index for each ramp level.
+    /// Glyph-table index for each glyph byte: density levels, then edges.
     pub ramp_glyphs: Vec<u8>,
+    /// Number of density levels at the start of `ramp_glyphs`.
+    density: usize,
     raw: Vec<u8>,
     scratch: Vec<u8>,
     current: Option<u32>,
@@ -164,7 +181,8 @@ impl Clip {
             return Err(bad("not a .luna clip"));
         }
         let vf = take(&mut p, 2)?;
-        if vf[0] != VERSION {
+        let version = vf[0];
+        if version != 1 && version != 2 {
             return Err(bad(format!("unsupported clip version {}", vf[0])));
         }
         let colour = vf[1] & FLAG_COLOUR != 0;
@@ -175,10 +193,20 @@ impl Clip {
         let frames = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
         let rl = u16at(take(&mut p, 2)?) as usize;
         let ramp = std::str::from_utf8(take(&mut p, rl)?).map_err(|_| bad("ramp is not UTF-8"))?.to_string();
+        let edges = if version >= 2 {
+            let el = u16at(take(&mut p, 2)?) as usize;
+            std::str::from_utf8(take(&mut p, el)?).map_err(|_| bad("edges are not UTF-8"))?.to_string()
+        } else {
+            String::new()
+        };
         if cols == 0 || rows == 0 || frames == 0 || !(fps > 0.0 && fps <= 240.0) {
             return Err(bad("clip header is out of range"));
         }
-        let ramp_glyphs = glyphs::parse_ramp(&ramp).map_err(bad)?;
+        let mut ramp_glyphs = glyphs::parse_ramp(&ramp).map_err(bad)?;
+        let density = ramp_glyphs.len();
+        for c in edges.chars() {
+            ramp_glyphs.push(glyphs::index_of(c).ok_or_else(|| bad("edge glyph not in the table"))?);
+        }
         let mut offsets = Vec::with_capacity(frames as usize);
         for _ in 0..frames {
             let len = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
@@ -186,10 +214,10 @@ impl Clip {
             take(&mut p, len as usize)?;
             offsets.push((start as u32, len));
         }
-        let header = Header { cols, rows, fps, frames, colour, ramp };
+        let header = Header { cols, rows, fps, frames, colour, ramp, edges, version };
         let raw = vec![0; header.frame_bytes()];
         let scratch = raw.clone();
-        Ok(Clip { header, data, offsets, ramp_glyphs, raw, scratch, current: None, dec: zstd::bulk::Decompressor::new()? })
+        Ok(Clip { header, data, offsets, ramp_glyphs, density, raw, scratch, current: None, dec: zstd::bulk::Decompressor::new()? })
     }
 
     pub fn frames(&self) -> u32 {
@@ -245,12 +273,68 @@ impl Clip {
     }
 
     /// Writes the current frame into a grid of the clip's size.
-    pub fn to_grid(&self, grid: &mut Grid, mono: [u8; 3]) {
+    /// Draws levels with `glyphs` instead of the clip's own ramp; levels are
+    /// spread evenly over the new set, whatever its length.
+    pub fn use_glyphs(&mut self, glyphs: &[u8]) {
+        if glyphs.len() < 2 {
+            return;
+        }
+        let n = self.density.max(2);
+        let m = glyphs.len();
+        for l in 0..self.density {
+            self.ramp_glyphs[l] = glyphs[(l as f32 * (m - 1) as f32 / (n - 1) as f32).round() as usize];
+        }
+    }
+
+    /// Writes the current frame into a grid of the clip's size. Mono clips
+    /// draw in `mono`. With `tint` > 0 every cell of a colour clip gets a
+    /// background of its own colour darkened to that share of its value.
+    pub fn to_grid(&self, grid: &mut Grid, mono: [u8; 3], tint: f32) {
         let top = self.ramp_glyphs.len() - 1;
+        let source = self.header.version >= 2;
+        let dtop = self.density.saturating_sub(1).max(1) as f32;
         for (i, (cell, &lv)) in grid.cells.iter_mut().zip(self.levels()).enumerate() {
             let g = self.ramp_glyphs[(lv as usize).min(top)];
-            *cell = Cell::new(g, self.rgb(i).unwrap_or(mono));
+            *cell = match self.rgb(i) {
+                None => Cell::new(g, mono),
+                Some(c) => {
+                    let fg = if source { glyph_colour(c) } else { c };
+                    let mut cell = Cell::new(g, fg);
+                    if tint > 0.0 {
+                        // v1 stored lifted colours: estimate the source from the level.
+                        let k = if source { tint } else { tint * (0.25 + 0.75 * (lv as f32).min(dtop) / dtop) };
+                        cell.bg = darken(c, k);
+                    }
+                    cell
+                }
+            };
         }
+    }
+}
+
+/// The colour a glyph is drawn in. A glyph covers only part of its cell, so
+/// dark colours are lifted toward full value (keeping hue) to read.
+#[inline]
+pub fn glyph_colour(rgb: [u8; 3]) -> [u8; 3] {
+    let m = rgb[0].max(rgb[1]).max(rgb[2]) as f32;
+    if m < 1.0 {
+        return [0, 0, 0];
+    }
+    let target = 90.0 + 165.0 * (m / 255.0);
+    let k = target / m;
+    let q = |c: u8| ((c as f32 * k).min(255.0)) as u8;
+    [q(rgb[0]), q(rgb[1]), q(rgb[2])]
+}
+
+/// A colour scaled toward black, never quite reaching it (black means "the
+/// screen background" to the painter).
+#[inline]
+pub fn darken(c: [u8; 3], k: f32) -> [u8; 3] {
+    let d = [(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8];
+    if d == [0, 0, 0] {
+        [1, 1, 1]
+    } else {
+        d
     }
 }
 
@@ -259,7 +343,7 @@ mod tests {
     use super::*;
 
     fn header(colour: bool, frames: u32) -> Header {
-        Header { cols: 7, rows: 3, fps: 24.0, frames, colour, ramp: " .:#".into() }
+        Header::new(7, 3, 24.0, frames, colour, " .:#", "")
     }
 
     fn frame(k: u8, n: usize) -> (Vec<u8>, Vec<u8>) {
@@ -307,7 +391,7 @@ mod tests {
         clip.seek(1).unwrap();
         assert!(clip.rgb(0).is_none());
         let mut g = Grid::new(7, 3);
-        clip.to_grid(&mut g, [1, 2, 3]);
+        clip.to_grid(&mut g, [1, 2, 3], 0.0);
         assert_eq!(g.cells[3].g, glyphs::g('#'));
         assert_eq!(g.cells[1].g, glyphs::g('.'));
         assert_eq!(g.cells[0].rgb, [1, 2, 3]);
@@ -346,5 +430,15 @@ mod tests {
         assert!(w.push(&f.0, Some(&f.1)).is_err());
         let w2 = ClipWriter::new(Vec::new(), header(true, 2), 1).unwrap();
         assert!(w2.finish().is_err());
+    }
+
+    #[test]
+    fn glyph_override_spreads_levels() {
+        let h = header(false, 1);
+        let mut clip = Clip::from_bytes(encode(&h, &[frame(0, 21)])).unwrap();
+        clip.use_glyphs(&glyphs::parse_ramp(" #").unwrap());
+        assert_eq!(clip.ramp_glyphs, glyphs::parse_ramp("  ##").unwrap());
+        clip.use_glyphs(&glyphs::parse_ramp(" .-=+*#%@").unwrap());
+        assert_eq!(clip.ramp_glyphs, glyphs::parse_ramp(" =*@").unwrap());
     }
 }

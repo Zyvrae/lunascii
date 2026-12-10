@@ -5,6 +5,26 @@
 /// Default ramp, darkest to brightest.
 pub const DEFAULT_RAMP: &str = " .:-=+*vxzucnoQ0$8B%#@";
 
+/// Named character sets, darkest glyph first.
+pub const PRESETS: &[(&str, &str)] = &[
+    ("classic", DEFAULT_RAMP),
+    ("simple", " .:-=+*#%@"),
+    ("dense", " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"),
+    ("blocks", " ·░▒▓█"),
+    ("lines", " .-~=═#"),
+    ("binary", " .01"),
+];
+
+/// The glyphs of a preset, by name.
+pub fn preset(name: &str) -> Option<&'static str> {
+    PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, r)| *r)
+}
+
+/// A preset name, or a ramp spelled out, as glyph indices.
+pub fn charset(s: &str) -> Result<Vec<u8>, String> {
+    parse_ramp(preset(s).unwrap_or(s))
+}
+
 const EXTRA: &str = "░▒▓█▀▄▌▐▖▗▘▙▚▛▜▝▞▟─│┌┐└┘├┤┬┴┼═║╭╮╯╰╱╲·";
 
 /// Number of glyphs in the table.
@@ -77,5 +97,15 @@ mod tests {
         assert_eq!(r[0], 0);
         assert!(parse_ramp("x").is_err());
         assert!(parse_ramp(" €").is_err());
+    }
+    #[test]
+    fn presets_parse_and_start_dark() {
+        for (name, r) in PRESETS {
+            let g = charset(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(g.len(), r.chars().count());
+            assert_eq!(g[0], 0, "{name} starts with a space");
+        }
+        assert_eq!(charset("Blocks").unwrap(), parse_ramp(" ·░▒▓█").unwrap());
+        assert_eq!(charset(" #").unwrap(), vec![0, g('#')]);
     }
 }

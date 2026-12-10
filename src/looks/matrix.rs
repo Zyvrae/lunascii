@@ -4,7 +4,7 @@
 use super::Look;
 use crate::glyphs::indices;
 use crate::grid::{Cell, Grid};
-use crate::rng::hash_rain as hash;
+use crate::rng::{hash_rain as hash, mix};
 
 struct Kind {
     speed: [f32; 2],
@@ -33,7 +33,12 @@ pub struct MatrixRain {
     far_sets: [Vec<u8>; 4],
     /// Speeds scale with the screen so a stream crosses it in similar time.
     pace: f32,
+    /// Per-stream colour to rain in, instead of the classic green.
+    tint: Option<Vec<[u8; 3]>>,
 }
+
+/// Cool moonlight white the wallpaper palette leans toward.
+const MOON: [u8; 3] = [185, 200, 255];
 
 impl MatrixRain {
     pub fn new(cols: usize, rows: usize) -> MatrixRain {
@@ -58,6 +63,32 @@ impl MatrixRain {
             thin: [indices("acdeghkmnorsuvxz=+*<>"), indices(":;!|il^~"), indices(".,'`")],
             far_sets: [indices("=+*<>|"), indices(":;!|il"), indices(":;!|il^~"), indices(".,'`")],
             pace,
+            tint: None,
+        }
+    }
+
+    /// Rains in `palette` instead of green: each stream takes one of its
+    /// colours, washed a little toward a cool moonlight white.
+    pub fn tint_with(&mut self, palette: &[[u8; 3]]) {
+        if palette.is_empty() {
+            return;
+        }
+        let n = palette.len();
+        self.tint = Some((0..self.cols).map(|c| mix(palette[((hash(c as i32, 9, 1) * n as f32) as usize).min(n - 1)], MOON, 0.25)).collect());
+    }
+
+    /// The colour of a glyph whose classic green is `green`, at cell `i`.
+    #[inline]
+    fn colour(&self, i: usize, green: [u8; 3], head: bool) -> [u8; 3] {
+        let Some(t) = &self.tint else { return green };
+        let c = t[i % self.cols];
+        // The green channel carries the classic palette's intensity.
+        let k = green[1] as f32 / 255.0 * 0.9;
+        let dim = [(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8];
+        if head {
+            mix(dim, [235, 240, 255], 0.55)
+        } else {
+            dim
         }
     }
 
@@ -146,7 +177,8 @@ impl MatrixRain {
                 let when =
                     if d == 0 { tick } else { ((t + hash(c as i32, r, 5) * 9.0) * (0.4 + hash(c as i32, r, 6) * 1.6)).floor() as i32 };
                 let gi = (hash(c as i32, r, when) * set.len() as f32) as usize;
-                grid.cells[c + r as usize * cols] = Cell::new(set[gi.min(set.len() - 1)], rgb);
+                let i = c + r as usize * cols;
+                grid.cells[i] = Cell::new(set[gi.min(set.len() - 1)], self.colour(i, rgb, d == 0));
             }
         }
     }

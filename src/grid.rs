@@ -8,16 +8,18 @@ pub struct Cell {
     pub g: u8,
     pub scale: u8,
     pub rgb: [u8; 3],
+    /// Cell background; black means the screen's background colour.
+    pub bg: [u8; 3],
 }
 
 impl Cell {
-    pub const BLANK: Cell = Cell { g: 0, scale: 1, rgb: [0, 0, 0] };
+    pub const BLANK: Cell = Cell { g: 0, scale: 1, rgb: [0, 0, 0], bg: [0, 0, 0] };
     /// A value no real cell has, used to force a redraw.
-    pub const INVALID: Cell = Cell { g: 255, scale: 255, rgb: [0, 0, 0] };
-    pub const COVERED: Cell = Cell { g: 0, scale: 0, rgb: [0, 0, 0] };
+    pub const INVALID: Cell = Cell { g: 255, scale: 255, rgb: [0, 0, 0], bg: [0, 0, 0] };
+    pub const COVERED: Cell = Cell { g: 0, scale: 0, rgb: [0, 0, 0], bg: [0, 0, 0] };
     #[inline]
     pub fn new(g: u8, rgb: [u8; 3]) -> Cell {
-        Cell { g, scale: 1, rgb }
+        Cell { g, scale: 1, rgb, bg: [0, 0, 0] }
     }
 }
 
@@ -57,6 +59,6 @@ impl Grid {
                 self.cells[y * self.cols + x] = Cell::COVERED;
             }
         }
-        self.set(c, r, Cell { g, scale: k as u8, rgb });
+        self.set(c, r, Cell { g, scale: k as u8, rgb, bg: [0, 0, 0] });
     }
 }

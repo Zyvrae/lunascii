@@ -52,11 +52,28 @@ pub fn write_pid() {
     let _ = std::fs::write(pid_path(), std::process::id().to_string());
 }
 
+/// The `lunascii` player binary: this one, or one next to this program (the
+/// settings app is installed beside it), or whatever `lunascii` is on PATH.
+pub fn player_exe() -> std::path::PathBuf {
+    let me = std::env::current_exe().ok();
+    if let Some(me) = &me {
+        if me.file_name().is_some_and(|n| n == "lunascii") {
+            return me.clone();
+        }
+        if let Some(sib) = me.parent().map(|d| d.join("lunascii")) {
+            if sib.is_file() {
+                return sib;
+            }
+        }
+    }
+    "lunascii".into()
+}
+
 /// Replaces any running wallpaper with `lunascii run --foreground <what>`
 /// detached in its own session, logging to the runtime dir.
 pub fn spawn(what: &str) -> Result<i32, String> {
     stop();
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = player_exe();
     let _ = std::fs::create_dir_all(runtime_dir());
     let log = std::fs::File::create(log_path()).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);

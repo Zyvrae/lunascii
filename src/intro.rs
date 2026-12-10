@@ -1,56 +1,113 @@
-//! The start-up sequence, played over the wallpaper's first frame:
+//! The start-up sequence: one of six intros, each drawn in characters and
+//! tinted with the picture's own palette, ending on the wallpaper.
 //!
-//! 1. **rain**     – matrix-style character rain
-//! 2. **assemble** – coarse blocks scramble and lock onto the picture,
-//!    rippling outward from the centre
-//! 3. **full**     – the whole picture in coarse ASCII
-//! 4. **sweep**    – a diagonal front refines it from coarse to fine cells
-//! 5. **hold**     – the fine picture, with subtle random re-scrambles
+//! * **rain**     – character rain, then coarse blocks scramble and lock onto
+//!   the picture rippling outward, and a sweep refines them to fine cells
+//! * **bloom**    – the picture blooms open from its brightest point
+//! * **scanline** – a scanline decodes it from top to bottom
+//! * **decode**   – a scrambling field resolves left to right
+//! * **dissolve** – palette static dissolves into it in soft patches
+//! * **cascade**  – glyphs fall and settle row by row from the bottom up
 
 use crate::atlas::density;
-use crate::glyphs::indices;
-use crate::grid::Grid;
+use crate::glyphs::{g, indices};
+use crate::grid::{Cell, Grid};
 use crate::looks::MatrixRain;
-use crate::rng::{hash3, mix};
+use crate::rng::{ease, hash3, mix, noise};
 use serde::{Deserialize, Serialize};
 
 pub const SCRAMBLE: &str = "!<>-_\\/[]{}=+*^?#%&$@0123456789abcdefxyz";
 /// Seconds a re-scrambled glyph stays scrambled.
 pub const RESCRAMBLE_SLOT: f32 = 0.12;
+/// The intros, by name.
+pub const KINDS: [&str; 6] = ["rain", "bloom", "scanline", "decode", "dissolve", "cascade"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntroConfig {
     pub enabled: bool,
-    /// Multiplies every stage's speed (2.0 plays the intro twice as fast).
+    /// "random" (a different intro on each start) or one of [`KINDS`].
+    pub style: String,
+    /// Multiplies every intro's speed (2.0 plays it twice as fast).
     pub speed: f32,
+    /// Seconds for bloom, scanline, decode, dissolve and cascade.
+    pub length: f32,
+    /// The rain intro's stages, in seconds.
     pub rain: f32,
     pub assemble: f32,
     pub full: f32,
     pub sweep: f32,
     pub hold: f32,
-    /// Share of glyphs re-scrambled in each 0.12 s slot during the hold.
+    /// Share of glyphs re-scrambled in each 0.12 s slot while flickering.
     pub rescramble: f32,
-    /// Keep re-scrambling forever on still pictures.
+    /// Keep re-scrambling a few glyphs forever on still pictures (idle
+    /// flicker). Off by default: a still wallpaper is then fully static
+    /// after the intro, with no redraws at all.
     pub still_rescramble: bool,
+    /// Colours of the intros: "wallpaper" (the picture's five dominant
+    /// colours) or "green" (classic terminal green).
+    pub rain_palette: String,
 }
 
 impl Default for IntroConfig {
     fn default() -> Self {
         IntroConfig {
             enabled: true,
+            style: "random".into(),
             speed: 1.0,
-            rain: 1.2,
-            assemble: 1.8,
-            full: 0.5,
-            sweep: 1.4,
-            hold: 1.0,
+            length: 3.0,
+            rain: 0.9,
+            assemble: 1.2,
+            full: 0.25,
+            sweep: 0.8,
+            hold: 0.3,
             rescramble: 0.003,
-            still_rescramble: true,
+            still_rescramble: false,
+            rain_palette: "wallpaper".into(),
         }
     }
 }
 
+/// Which intro to play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Rain,
+    Bloom,
+    Scanline,
+    Decode,
+    Dissolve,
+    Cascade,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Option<Kind> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "rain" => Kind::Rain,
+            "bloom" => Kind::Bloom,
+            "scanline" | "scan" => Kind::Scanline,
+            "decode" | "scramble" => Kind::Decode,
+            "dissolve" | "noise" => Kind::Dissolve,
+            "cascade" => Kind::Cascade,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        KINDS[self as usize]
+    }
+}
+
+/// A seed for picking the intro, fixed for the life of the process (so every
+/// monitor plays the same one) and different on each start.
+pub fn session_seed() -> u32 {
+    use std::sync::OnceLock;
+    static S: OnceLock<u32> = OnceLock::new();
+    *S.get_or_init(|| {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32);
+        n ^ std::process::id().rotate_left(16)
+    })
+}
+
+/// Stages of the rain intro.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum Stage {
@@ -62,10 +119,12 @@ pub enum Stage {
     Done,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl IntroConfig {
+    fn k(&self) -> f32 {
+        1.0 / self.speed.max(0.05)
+    }
     fn times(&self) -> [f32; 5] {
-        let k = 1.0 / self.speed.max(0.05);
+        let k = self.k();
         let mut acc = 0.0;
         let mut out = [0.0; 5];
         for (i, d) in [self.rain, self.assemble, self.full, self.sweep, self.hold].iter().enumerate() {
@@ -74,18 +133,29 @@ impl IntroConfig {
         }
         out
     }
-    /// Total length in seconds (0 when disabled).
-    pub fn length(&self) -> f32 {
-        if self.enabled {
-            self.times()[4]
-        } else {
-            0.0
+
+    /// The intro to play: `style` when it names one, otherwise one picked by
+    /// `seed`. None when intros are off.
+    pub fn kind(&self, seed: u32) -> Option<Kind> {
+        if !self.enabled || self.style.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        Some(Kind::parse(&self.style).unwrap_or_else(|| {
+            let i = (hash3(seed as i32, 77, 5) * KINDS.len() as f32) as usize;
+            Kind::parse(KINDS[i.min(KINDS.len() - 1)]).unwrap()
+        }))
+    }
+
+    /// Length of an intro in seconds.
+    pub fn length_of(&self, kind: Kind) -> f32 {
+        match kind {
+            Kind::Rain => self.times()[4],
+            _ => self.length.clamp(0.5, 10.0) * self.k(),
         }
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stage_at(&self, t: f32) -> Stage {
-        if !self.enabled {
-            return Stage::Done;
-        }
         let ts = self.times();
         [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold]
             .into_iter()
@@ -93,8 +163,9 @@ impl IntroConfig {
             .find(|(_, end)| t < *end)
             .map_or(Stage::Done, |(s, _)| s)
     }
-    /// A representative time inside a stage, for previews (the sweep is
+    /// A representative time inside a rain stage, for previews (the sweep is
     /// shown mid-way through its last, coarse-to-fine pass).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn middle_of(&self, stage: Stage) -> f32 {
         let ts = self.times();
         let i = [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold].iter().position(|s| *s == stage).unwrap_or(4);
@@ -102,6 +173,62 @@ impl IntroConfig {
         let f = if stage == Stage::Sweep { 0.72 } else { 0.5 };
         start + (ts[i] - start) * f
     }
+}
+
+/// The picture's dominant colours, most common first: k-means over the
+/// colours of its non-blank cells, lifted so each reads as a glyph colour.
+pub fn palette(grid: &Grid, k: usize) -> Vec<[u8; 3]> {
+    let pts: Vec<[f32; 3]> = grid
+        .cells
+        .iter()
+        .filter(|c| c.g != 0 || c.bg != [0, 0, 0])
+        .step_by((grid.cells.len() / 6000).max(1))
+        .map(|c| {
+            let v = if c.rgb != [0, 0, 0] { c.rgb } else { c.bg };
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    if pts.is_empty() {
+        return vec![[170, 185, 235], [120, 140, 210], [200, 210, 245], [90, 110, 180], [150, 160, 220]][..k.min(5)].to_vec();
+    }
+    // Seed with points spread through brightness order, then refine.
+    let mut order: Vec<usize> = (0..pts.len()).collect();
+    order.sort_by(|&a, &b| (pts[a][0] + pts[a][1] + pts[a][2]).total_cmp(&(pts[b][0] + pts[b][1] + pts[b][2])));
+    let mut centres: Vec<[f32; 3]> = (0..k).map(|i| pts[order[(i * 2 + 1) * pts.len() / (2 * k)]]).collect();
+    let mut counts = vec![0usize; k];
+    for _ in 0..10 {
+        let mut sums = vec![[0.0f32; 3]; k];
+        counts.iter_mut().for_each(|c| *c = 0);
+        for p in &pts {
+            let j = (0..k)
+                .min_by(|&a, &b| {
+                    let d = |c: &[f32; 3]| (c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2);
+                    d(&centres[a]).total_cmp(&d(&centres[b]))
+                })
+                .unwrap();
+            counts[j] += 1;
+            for ch in 0..3 {
+                sums[j][ch] += p[ch];
+            }
+        }
+        for j in 0..k {
+            if counts[j] > 0 {
+                centres[j] = [sums[j][0] / counts[j] as f32, sums[j][1] / counts[j] as f32, sums[j][2] / counts[j] as f32];
+            }
+        }
+    }
+    let mut idx: Vec<usize> = (0..k).collect();
+    idx.sort_by_key(|&j| std::cmp::Reverse(counts[j]));
+    idx.iter()
+        .map(|&j| {
+            let c = centres[j];
+            // Lift to a readable value, keeping hue.
+            let m = c[0].max(c[1]).max(c[2]).max(1.0);
+            let t = 150.0 + 105.0 * (m / 255.0);
+            let f = |x: f32| (x * t / m).min(255.0) as u8;
+            [f(c[0]), f(c[1]), f(c[2])]
+        })
+        .collect()
 }
 
 /// Builds a k×k-block version of `fine`: each block takes the ramp glyph
@@ -148,19 +275,54 @@ pub fn rescramble(grid: &mut Grid, t: f32, rate: f32, scramble: &[u8]) {
 }
 
 pub struct Intro {
+    kind: Kind,
     cfg: IntroConfig,
+    length: f32,
     times: [f32; 5],
-    rain: MatrixRain,
-    /// Picture at each block size, coarsest first, ending with the fine one.
-    levels: Vec<(usize, Grid)>,
-    /// Per coarsest block: distance from the centre (0..1) and two jitters.
-    blocks: Vec<(f32, f32, f32)>,
+    target: Grid,
+    palette: Vec<[u8; 3]>,
     scramble: Vec<u8>,
+    rain: Option<MatrixRain>,
+    /// Rain only: the picture at each block size, coarsest first, ending
+    /// with the fine one, and per coarsest block its distance from the
+    /// centre (0..1) and two jitters.
+    levels: Vec<(usize, Grid)>,
+    blocks: Vec<(f32, f32, f32)>,
+    /// Bloom only: where it starts, in cells.
+    origin: (f32, f32),
 }
 
 impl Intro {
     /// `ramp` is the set of glyphs coarse blocks may use.
-    pub fn new(target: &Grid, ramp: &[u8], cfg: &IntroConfig) -> Intro {
+    pub fn new(target: &Grid, ramp: &[u8], cfg: &IntroConfig, kind: Kind) -> Intro {
+        let palette = if cfg.rain_palette.eq_ignore_ascii_case("green") {
+            vec![[0, 215, 70], [110, 255, 140], [0, 170, 55], [60, 200, 100], [0, 130, 45]]
+        } else {
+            palette(target, 5)
+        };
+        let mut intro = Intro {
+            kind,
+            cfg: cfg.clone(),
+            length: cfg.length_of(kind),
+            times: cfg.times(),
+            target: target.clone(),
+            palette,
+            scramble: indices(SCRAMBLE),
+            rain: None,
+            levels: Vec::new(),
+            blocks: Vec::new(),
+            origin: (0.0, 0.0),
+        };
+        match kind {
+            Kind::Rain => intro.setup_rain(ramp),
+            Kind::Bloom => intro.origin = brightest(target),
+            _ => {}
+        }
+        intro
+    }
+
+    fn setup_rain(&mut self, ramp: &[u8]) {
+        let target = &self.target;
         let kmax = if target.cols >= 96 && target.rows >= 24 {
             4
         } else if target.cols >= 24 && target.rows >= 8 {
@@ -168,47 +330,77 @@ impl Intro {
         } else {
             1
         };
-        let mut levels = Vec::new();
         let mut k = kmax;
         while k > 1 {
-            levels.push((k, coarsen(target, k, ramp)));
+            self.levels.push((k, coarsen(target, k, ramp)));
             k /= 2;
         }
-        levels.push((1, target.clone()));
+        self.levels.push((1, target.clone()));
         let (bc, br) = (target.cols.div_ceil(kmax), target.rows.div_ceil(kmax));
-        let mut blocks = Vec::with_capacity(bc * br);
+        let aspect = target.rows as f32 * 2.0 / target.cols as f32;
+        let dmax = 0.5f32.hypot(0.5 * aspect);
         for y in 0..br {
             for x in 0..bc {
                 // Distance in screen units (cells are twice as tall as wide).
                 let dx = (x as f32 + 0.5) / bc as f32 - 0.5;
-                let dy = ((y as f32 + 0.5) / br as f32 - 0.5) * (target.rows as f32 * 2.0 / target.cols as f32);
-                let dmax = 0.5f32.hypot(0.5 * target.rows as f32 * 2.0 / target.cols as f32);
-                let d = dx.hypot(dy) / dmax;
-                blocks.push((d, hash3(x as i32, y as i32, 7), hash3(x as i32, y as i32, 8)));
+                let dy = ((y as f32 + 0.5) / br as f32 - 0.5) * aspect;
+                self.blocks.push((dx.hypot(dy) / dmax, hash3(x as i32, y as i32, 7), hash3(x as i32, y as i32, 8)));
             }
         }
-        Intro {
-            cfg: cfg.clone(),
-            times: cfg.times(),
-            rain: MatrixRain::new(target.cols, target.rows),
-            levels,
-            blocks,
-            scramble: indices(SCRAMBLE),
+        let mut rain = MatrixRain::new(target.cols, target.rows);
+        if !self.cfg.rain_palette.eq_ignore_ascii_case("green") {
+            rain.tint_with(&self.palette);
         }
+        self.rain = Some(rain);
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     pub fn length(&self) -> f32 {
-        self.times[4]
+        self.length
+    }
+
+    /// A palette colour for cell `i` (stable per cell, or per `salt`).
+    #[inline]
+    fn tint(&self, i: usize, salt: i32) -> [u8; 3] {
+        let n = self.palette.len();
+        self.palette[((hash3(i as i32, salt, 91) * n as f32) as usize).min(n - 1)]
+    }
+
+    /// A scrambling glyph for cell `i`, changing every `slot` seconds.
+    #[inline]
+    fn noise_glyph(&self, i: usize, t: f32, slot: f32) -> u8 {
+        let s = (t / slot).floor() as i32;
+        let n = self.scramble.len();
+        self.scramble[((hash3(i as i32, s, 3) * n as f32) as usize).min(n - 1)]
     }
 
     /// Renders the intro at time `t`. Returns false once it is over.
     pub fn render(&mut self, t: f32, out: &mut Grid) -> bool {
-        let [t0, t1, t2, t3, t4] = self.times;
+        if t >= self.length {
+            return false;
+        }
+        let p = (t / self.length).clamp(0.0, 1.0);
+        match self.kind {
+            Kind::Rain => self.render_rain(t, out),
+            Kind::Bloom => self.render_bloom(t, p, out),
+            Kind::Scanline => self.render_scanline(t, p, out),
+            Kind::Decode => self.render_decode(t, p, out),
+            Kind::Dissolve => self.render_dissolve(t, p, out),
+            Kind::Cascade => self.render_cascade(t, p, out),
+        }
+        true
+    }
+
+    fn render_rain(&mut self, t: f32, out: &mut Grid) {
+        let [t0, t1, t2, t3, _] = self.times;
         let (kmax, _) = self.levels[0];
         if t < t1 {
-            self.rain.draw(t, out, true);
+            self.rain.as_mut().unwrap().draw(t, out, true);
             if t < t0 {
-                return true;
+                return;
             }
             let p = (t - t0) / (t1 - t0).max(1e-3);
             let coarse = &self.levels[0].1;
@@ -224,24 +416,24 @@ impl Intro {
                 let tc = coarse.get(x, y);
                 if p < lock {
                     let gi = (hash3(b as i32, slot, 3) * self.scramble.len() as f32) as usize;
-                    let rgb = if tc.g == 0 { [60, 200, 100] } else { mix(tc.rgb, [255, 255, 255], 0.35) };
+                    let rgb = if tc.g == 0 { self.tint(b, 0) } else { mix(tc.rgb, [255, 255, 255], 0.35) };
                     out.set_block(x, y, kmax, self.scramble[gi.min(self.scramble.len() - 1)], rgb);
                 } else {
                     let flash = 1.0 - ((p - lock) / 0.08).min(1.0);
                     out.set_block(x, y, kmax, tc.g, mix(tc.rgb, [255, 255, 255], flash * 0.7));
                 }
             }
-            return true;
+            return;
         }
         if t < t2 {
             out.cells.copy_from_slice(&self.levels[0].1.cells);
-            return true;
+            return;
         }
         if t < t3 {
             let m = self.levels.len() - 1;
             if m == 0 {
                 out.cells.copy_from_slice(&self.levels[0].1.cells);
-                return true;
+                return;
             }
             let p = (t - t2) / (t3 - t2).max(1e-3) * m as f32;
             let i = (p.floor() as usize).min(m - 1);
@@ -261,15 +453,194 @@ impl Intro {
                     }
                 }
             }
-            return true;
+            return;
         }
-        if t < t4 {
-            out.cells.copy_from_slice(&self.levels.last().unwrap().1.cells);
-            rescramble(out, t, self.cfg.rescramble, &self.scramble);
-            return true;
-        }
-        false
+        out.cells.copy_from_slice(&self.target.cells);
+        rescramble(out, t, self.cfg.rescramble * 4.0, &self.scramble);
     }
+
+    /// A glyph mid-decode: scrambling, in a palette colour pulled toward the
+    /// target's as `k` (0..1) grows.
+    fn decoding(&self, i: usize, t: f32, k: f32) -> Cell {
+        let tc = self.target.cells[i];
+        let base = if tc.g != 0 { mix(self.tint(i, 0), tc.rgb, k) } else { self.tint(i, 0) };
+        Cell::new(self.noise_glyph(i, t, 0.05), mix(base, [255, 255, 255], 0.25 * (1.0 - k)))
+    }
+
+    fn render_bloom(&self, t: f32, p: f32, out: &mut Grid) {
+        let (cols, rows) = (out.cols, out.rows);
+        let (ox, oy) = self.origin;
+        // Distances in screen units: a cell is twice as tall as wide.
+        let far = [(0.0, 0.0), (cols as f32, 0.0), (0.0, rows as f32), (cols as f32, rows as f32)]
+            .iter()
+            .map(|(x, y)| (x - ox).hypot((y - oy) * 2.0))
+            .fold(0.0, f32::max);
+        let band = far * 0.14;
+        let radius = ease((p / 0.88).min(1.0)) * (far + band);
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                let d = (c as f32 + 0.5 - ox).hypot((r as f32 + 0.5 - oy) * 2.0);
+                // A wobbly front, so the bloom isn't a perfect circle.
+                let ang = (r as f32 * 2.0 - oy * 2.0).atan2(c as f32 - ox);
+                let front = radius - d * (1.0 + 0.08 * (ang * 5.0 + t * 1.3).sin());
+                out.cells[i] = if front >= band {
+                    self.target.cells[i]
+                } else if front >= 0.0 {
+                    let k = front / band;
+                    if hash3(i as i32, 5, 17) < k * k {
+                        self.target.cells[i]
+                    } else {
+                        self.decoding(i, t, k)
+                    }
+                } else if front > -band * 0.6 && hash3(i as i32, (t / 0.08) as i32, 23) < 0.12 * (1.0 + front / (band * 0.6)) {
+                    // sparks just ahead of the front
+                    Cell::new(g(if hash3(i as i32, 1, 2) < 0.5 { '.' } else { '*' }), self.tint(i, 1))
+                } else {
+                    Cell::BLANK
+                };
+            }
+        }
+    }
+
+    fn render_scanline(&self, t: f32, p: f32, out: &mut Grid) {
+        let (cols, rows) = (out.cols, out.rows);
+        let band = (rows as f32 * 0.12).max(2.0);
+        let line = ease((p / 0.9).min(1.0)) * (rows as f32 + band + 1.0);
+        let lr = line.floor() as isize;
+        let slot = (t / 0.07) as i32;
+        for r in 0..rows {
+            let behind = line - r as f32; // rows the line has passed this one by
+            for c in 0..cols {
+                let i = r * cols + c;
+                out.cells[i] = if behind >= band {
+                    self.target.cells[i]
+                } else if behind > 1.0 {
+                    let k = (behind - 1.0) / (band - 1.0);
+                    if hash3(i as i32, 9, 4) < k {
+                        self.target.cells[i]
+                    } else {
+                        self.decoding(i, t, k)
+                    }
+                } else if r as isize == lr {
+                    // the beam itself
+                    let pc = self.palette[0];
+                    Cell::new(g(if hash3(c as i32, slot, 8) < 0.85 { '═' } else { '─' }), mix(pc, [255, 255, 255], 0.55))
+                } else if hash3(i as i32, slot, 12) < 0.035 * (1.0 - (r as f32 - line) / rows as f32) {
+                    // faint static still to be decoded
+                    Cell::new(g(if hash3(i as i32, slot, 13) < 0.6 { '.' } else { ':' }), mix(self.tint(i, 2), [0, 0, 0], 0.5))
+                } else {
+                    Cell::BLANK
+                };
+            }
+        }
+    }
+
+    fn render_decode(&self, t: f32, p: f32, out: &mut Grid) {
+        let (cols, rows) = (out.cols, out.rows);
+        let spread = 0.3 * cols as f32;
+        let front = ease((p / 0.92).min(1.0)) * (cols as f32 + spread + 4.0);
+        // The field fades in during the first fifth.
+        let fade = (p / 0.2).min(1.0);
+        for r in 0..rows {
+            let lag = hash3(r as i32, 3, 31) * 0.6 * spread + noise(r as f32 * 0.15, 1.0) * 0.4 * spread;
+            for c in 0..cols {
+                let i = r * cols + c;
+                let x = front - lag - c as f32; // cols the front has passed this one by
+                let tc = self.target.cells[i];
+                out.cells[i] = if x >= 3.0 {
+                    tc
+                } else if x >= 0.0 {
+                    // just locked: flash
+                    Cell { rgb: mix(tc.rgb, [255, 255, 255], 0.6 * (1.0 - x / 3.0)), ..tc }
+                } else if tc.g != 0 || hash3(i as i32, 2, 9) < 0.25 {
+                    let mut cell = self.decoding(i, t, 0.0);
+                    cell.rgb = mix([0, 0, 0], cell.rgb, fade * (0.45 + 0.35 * density()[tc.g as usize].min(1.0)));
+                    cell
+                } else {
+                    Cell::BLANK
+                };
+            }
+        }
+    }
+
+    fn render_dissolve(&self, t: f32, p: f32, out: &mut Grid) {
+        let (cols, rows) = (out.cols, out.rows);
+        let q = ease((p / 0.9).min(1.0)) * 1.25 - 0.1;
+        let slot = (t / 0.05) as i32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                // Patches dissolve first, then the speckle between them.
+                let th = 0.65 * noise(c as f32 * 0.06, r as f32 * 0.12) + 0.35 * hash3(i as i32, 4, 4);
+                out.cells[i] = if q > th + 0.06 {
+                    self.target.cells[i]
+                } else if q > th {
+                    let k = (q - th) / 0.06;
+                    Cell { rgb: mix([255, 255, 255], self.target.cells[i].rgb, k), ..self.target.cells[i] }
+                } else if hash3(i as i32, slot, 6) < 0.55 {
+                    let v = 0.35 + 0.5 * hash3(i as i32, slot, 7);
+                    Cell::new(self.noise_glyph(i, t, 0.05), mix([0, 0, 0], self.tint(i, slot), v))
+                } else {
+                    Cell::BLANK
+                };
+            }
+        }
+    }
+
+    fn render_cascade(&self, _t: f32, p: f32, out: &mut Grid) {
+        let (cols, rows) = (out.cols, out.rows);
+        out.clear();
+        let fall = 0.16;
+        for c in 0..cols {
+            let jit = hash3(c as i32, 7, 7) * 0.07;
+            for r in (0..rows).rev() {
+                let i = r * cols + c;
+                // Bottom row settles first, the top row last.
+                let settle = (rows - 1 - r) as f32 / rows as f32 * 0.78 + jit + fall;
+                let tc = self.target.cells[i];
+                if p >= settle {
+                    // landed: a brief flash, then the picture
+                    let k = ((p - settle) / 0.05).min(1.0);
+                    out.cells[i] = Cell { rgb: mix(mix(self.tint(i, 0), [255, 255, 255], 0.4), tc.rgb, k), ..tc };
+                } else if p >= settle - fall && tc.g != 0 && hash3(i as i32, 11, 3) < 0.4 {
+                    // falling from the top toward row r
+                    let y = (r as f32 * (1.0 - (settle - p) / fall)).floor() as usize;
+                    let j = y * cols + c;
+                    if out.cells[j].g == 0 {
+                        out.cells[j] = Cell::new(tc.g, mix(self.tint(i, 0), [255, 255, 255], 0.2));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The centre of the brightest patch of the picture, in cells.
+fn brightest(target: &Grid) -> (f32, f32) {
+    let d = density();
+    let (bw, bh) = (8usize, 4usize);
+    let mut best = (f32::MIN, (target.cols as f32 / 2.0, target.rows as f32 / 2.0));
+    for by in (0..target.rows).step_by(bh) {
+        for bx in (0..target.cols).step_by(bw) {
+            let mut s = 0.0;
+            for y in by..(by + bh).min(target.rows) {
+                for x in bx..(bx + bw).min(target.cols) {
+                    let c = target.get(x, y);
+                    let v = c.rgb[0].max(c.rgb[1]).max(c.rgb[2]) as f32 / 255.0;
+                    s += v * (0.3 + d[c.g as usize]);
+                }
+            }
+            // Prefer the middle a little, so a bright edge doesn't win by a hair.
+            let cx = (bx as f32 + bw as f32 / 2.0) / target.cols as f32 - 0.5;
+            let cy = (by as f32 + bh as f32 / 2.0) / target.rows as f32 - 0.5;
+            let s = s * (1.0 - 0.3 * cx.hypot(cy));
+            if s > best.0 {
+                best = (s, (bx as f32 + bw as f32 / 2.0, by as f32 + bh as f32 / 2.0));
+            }
+        }
+    }
+    best.1
 }
 
 #[cfg(test)]
@@ -308,7 +679,7 @@ mod tests {
     fn stages_run_in_order_and_end_on_the_picture() {
         let cfg = IntroConfig::default();
         let t = target();
-        let mut intro = Intro::new(&t, &indices(DEFAULT_RAMP), &cfg);
+        let mut intro = Intro::new(&t, &indices(DEFAULT_RAMP), &cfg, Kind::Rain);
         let mut out = Grid::new(t.cols, t.rows);
         let order = [Stage::Rain, Stage::Assemble, Stage::Full, Stage::Sweep, Stage::Hold];
         for s in order {
@@ -333,5 +704,77 @@ mod tests {
         rescramble(&mut g2, 1.0, 0.01, &indices(SCRAMBLE));
         let diff = g2.cells.iter().zip(&t.cells).filter(|(a, b)| a != b).count();
         assert!(diff > 0 && diff < 60, "{diff}");
+    }
+
+    #[test]
+    fn rain_takes_the_wallpaper_palette_unless_green() {
+        let t = target();
+        let mut out = Grid::new(t.cols, t.rows);
+        let greenish = |g: &Grid| g.cells.iter().filter(|c| c.g != 0).all(|c| c.rgb[1] > c.rgb[0] && c.rgb[1] > c.rgb[2]);
+        let cfg = IntroConfig { rain_palette: "green".into(), ..Default::default() };
+        Intro::new(&t, &indices(DEFAULT_RAMP), &cfg, Kind::Rain).render(0.5, &mut out);
+        assert!(out.cells.iter().any(|c| c.g != 0));
+        assert!(greenish(&out));
+        Intro::new(&t, &indices(DEFAULT_RAMP), &IntroConfig::default(), Kind::Rain).render(0.5, &mut out);
+        assert!(out.cells.iter().any(|c| c.g != 0));
+        assert!(!greenish(&out), "the picture is orange: no green rain");
+    }
+
+    #[test]
+    fn palette_finds_dominant_colours() {
+        let mut t = target(); // orange block on blank
+        for y in 0..5 {
+            for x in 0..120 {
+                t.set(x, y, Cell::new(g('#'), [20, 60, 200]));
+            }
+        }
+        let p = palette(&t, 5);
+        assert_eq!(p.len(), 5);
+        let orange = |c: &[u8; 3]| c[0] > c[1] && c[1] > c[2];
+        let blue = |c: &[u8; 3]| c[2] > c[0] && c[2] > c[1];
+        assert!(orange(&p[0]), "the biggest area comes first: {p:?}");
+        assert!(p.iter().any(blue));
+        assert!(p.iter().all(|c| c.iter().any(|&v| v >= 150)), "lifted to read: {p:?}");
+    }
+
+    #[test]
+    fn every_intro_plays_2_to_4_seconds_and_ends_on_the_picture() {
+        let t = target();
+        let cfg = IntroConfig::default();
+        for name in KINDS {
+            let k = Kind::parse(name).unwrap();
+            assert_eq!(k.name(), name);
+            let mut intro = Intro::new(&t, &indices(DEFAULT_RAMP), &cfg, k);
+            assert!((2.0..=4.0).contains(&intro.length()), "{name}: {}", intro.length());
+            let mut out = Grid::new(t.cols, t.rows);
+            let mut changes = 0;
+            let mut last = out.clone();
+            let mut tt = 0.0;
+            while tt < intro.length() {
+                assert!(intro.render(tt, &mut out), "{name} at {tt}");
+                changes += (out != last) as usize;
+                last = out.clone();
+                tt += 1.0 / 30.0;
+            }
+            assert!(changes > 30, "{name} animates ({changes} changed frames)");
+            // it never shows green when the picture has none
+            assert!(!out.cells.iter().any(|c| c.g != 0 && c.rgb[1] > 150 && c.rgb[0] < 100 && c.rgb[2] < 100), "{name}");
+            // close to the end, the picture is (nearly) all there
+            intro.render(intro.length() * 0.995, &mut out);
+            let same = out.cells.iter().zip(&t.cells).filter(|(a, b)| a.g == b.g).count();
+            assert!(same as f32 > 0.9 * t.cells.len() as f32, "{name}: {same}");
+            assert!(!intro.render(intro.length(), &mut out));
+        }
+    }
+
+    #[test]
+    fn style_picks_random_fixed_or_none() {
+        let cfg = IntroConfig::default();
+        let picks: std::collections::HashSet<_> = (0..200).map(|s| cfg.kind(s).unwrap()).collect();
+        assert_eq!(picks.len(), 6, "random reaches every intro");
+        let fixed = IntroConfig { style: "bloom".into(), ..Default::default() };
+        assert!((0..20).all(|s| fixed.kind(s) == Some(Kind::Bloom)));
+        assert_eq!(IntroConfig { style: "off".into(), ..Default::default() }.kind(1), None);
+        assert_eq!(IntroConfig { enabled: false, ..Default::default() }.kind(1), None);
     }
 }
