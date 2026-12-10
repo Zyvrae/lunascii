@@ -234,9 +234,10 @@ impl Sampler {
             *l = srgb_to_linear(i as u8);
         }
         let n = cols * SUB_X * rows * SUB_Y;
-        // Sobel answers a luminance step of d with about 3d after the blur;
-        // the default finds steps of a tenth of full scale. Kept squared.
-        let step = if sensitivity > 0.0 { 0.1 / sensitivity } else { f32::INFINITY };
+        // Sobel answers a luminance step of d with about 3d after the blur.
+        // The default only takes strong contours, steps of a quarter of full
+        // scale: everything else reads better as density glyphs. Kept squared.
+        let step = if sensitivity > 0.0 { 0.25 / sensitivity } else { f32::INFINITY };
         let threshold = (3.0 * step) * (3.0 * step);
         Sampler { cols, rows, lin, lum: vec![0.0; n], tmp: vec![0.0; n], threshold }
     }
@@ -295,7 +296,7 @@ impl Sampler {
         }
         let at = |x: isize, y: isize| self.lum[(y.clamp(0, h as isize - 1) as usize) * w + x.clamp(0, w as isize - 1) as usize];
         let mut out = vec![0u8; cols * rows];
-        let need = (SUB_X * SUB_Y) as f32 * 0.22;
+        let need = (SUB_X * SUB_Y) as f32 * 0.3;
         for r in 0..rows {
             for c in 0..cols {
                 // Structure tensor of the strong edges: doubling the angle
@@ -304,8 +305,14 @@ impl Sampler {
                 for sy in 0..SUB_Y {
                     for sx in 0..SUB_X {
                         let (x, y) = ((c * SUB_X + sx) as isize, (r * SUB_Y + sy) as isize);
-                        let gx = at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1);
-                        let gy = at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1);
+                        let gx = at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1)
+                            - at(x - 1, y - 1)
+                            - 2.0 * at(x - 1, y)
+                            - at(x - 1, y + 1);
+                        let gy = at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1)
+                            - at(x - 1, y - 1)
+                            - 2.0 * at(x, y - 1)
+                            - at(x + 1, y - 1);
                         let m2 = gx * gx + gy * gy;
                         if m2 > self.threshold {
                             m2sum += m2;
@@ -323,7 +330,7 @@ impl Sampler {
                 }
                 // Coherence: a clear direction, not texture or a corner.
                 let coherence = sxx.hypot(sxy) / m2sum.max(1e-9);
-                if coherence < 0.35 {
+                if coherence < 0.6 {
                     continue;
                 }
                 // Gradient angle in [0, 180), y pointing down.
@@ -443,9 +450,8 @@ pub fn decode_video(path: &Path, opts: &Options, progress: &mut dyn FnMut(f32)) 
     let (tw, th) = (cols as u32 * opts.cell_w, rows as u32 * opts.cell_h);
     let mut sampler = Sampler::new(cols, rows, opts.edges);
     let (sw, sh) = sampler.sample_size();
-    let vf = format!(
-        "fps={fps},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},scale={sw}:{sh}:flags=area,format=rgb24"
-    );
+    let vf =
+        format!("fps={fps},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},scale={sw}:{sh}:flags=area,format=rgb24");
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-t", &format!("{secs}"), "-i"])
         .arg(path)
@@ -677,9 +683,35 @@ mod tests {
         let n = glyphs::DEFAULT_RAMP.chars().count() as u8;
         assert!(clip.levels().contains(&n), "a '|' level");
         let mut g = crate::grid::Grid::new(20, 10);
-        clip.to_grid(&mut g, [0, 0, 0], 0.3);
+        clip.to_grid(&mut g, &crate::clip::CellStyle { tint: 0.3, lift: true, ..crate::clip::CellStyle::PLAIN });
         assert!(g.cells.iter().any(|c| c.g == glyphs::g('|')));
         assert!(g.cells.iter().all(|c| c.bg != [0, 0, 0]), "tinted backgrounds");
+    }
+
+    #[test]
+    fn dark_cells_become_spaces_and_glyphs_keep_source_colour() {
+        // a dark-to-bright ramp across the image
+        let img = image::RgbImage::from_fn(200, 40, |x, _| {
+            let v = (x * 255 / 199) as u8;
+            image::Rgb([v, v / 2, v / 4])
+        });
+        let opts = Options { cell_w: 10, cell_h: 20, target_w: 200, target_h: 40, edges: 0.0, dither: 0.0, ..Default::default() };
+        let mut buf = Vec::new();
+        encode(&frames_from_image(&img, &opts), &opts, &mut buf).unwrap();
+        let mut clip = Clip::from_bytes(buf).unwrap();
+        clip.seek(0).unwrap();
+        let mut g = crate::grid::Grid::new(20, 2);
+        let style = crate::config::Config::default().cell_style();
+        clip.to_grid(&mut g, &style);
+        let row: Vec<_> = g.cells[..20].to_vec();
+        let space = glyphs::g(' ');
+        // the darkest ~quarter of the ramp (luma under 0.15) is empty
+        assert!(row[..4].iter().all(|c| c.g == space), "{:?}", row.iter().map(|c| glyphs::char_of(c.g)).collect::<String>());
+        assert!(row[10..].iter().all(|c| c.g != space));
+        // classic: no tinted background, and the glyph keeps the source hue unlifted
+        assert!(row.iter().all(|c| c.bg == [0, 0, 0]));
+        let c = row[12];
+        assert!(c.rgb[0] < 200 && c.rgb[0] > c.rgb[1] && c.rgb[1] > c.rgb[2], "{:?}", c.rgb);
     }
 
     #[test]

@@ -74,7 +74,8 @@ impl MatrixRain {
             return;
         }
         let n = palette.len();
-        self.tint = Some((0..self.cols).map(|c| mix(palette[((hash(c as i32, 9, 1) * n as f32) as usize).min(n - 1)], MOON, 0.25)).collect());
+        self.tint =
+            Some((0..self.cols).map(|c| mix(palette[((hash(c as i32, 9, 1) * n as f32) as usize).min(n - 1)], MOON, 0.25)).collect());
     }
 
     /// The colour of a glyph whose classic green is `green`, at cell `i`.

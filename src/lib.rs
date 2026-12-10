@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod glyphs;
 pub mod grid;
 pub mod intro;
+pub mod layout;
 pub mod looks;
 pub mod preview;
 pub mod render;

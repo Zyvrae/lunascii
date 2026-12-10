@@ -115,7 +115,7 @@ impl Look for Aurora {
         for c in 0..cols {
             let x = c as f32 + 0.5;
             let xf = x / sx; // in original columns
-            // The hem: a slow fold and a quicker ripple running along it.
+                             // The hem: a slow fold and a quicker ripple running along it.
             let y0 = self.hem + s * (1.2 * (xf * 0.12 + t * 0.35).sin() + 0.55 * (xf * 0.31 - t * 0.7 + 1.0).sin());
             let slope = 1.2 * 0.12 * (xf * 0.12 + t * 0.35).cos() + 0.55 * 0.31 * (xf * 0.31 - t * 0.7 + 1.0).cos();
             // Light surges along the curtain and gathers where a fold is seen edge on.

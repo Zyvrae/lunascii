@@ -8,6 +8,7 @@
 
 use crate::config::Config;
 use crate::grid::Cell;
+use crate::layout;
 use crate::render::{Painter, Rect};
 use crate::scene::{Scene, Spec};
 use smithay_client_toolkit::{
@@ -222,21 +223,16 @@ impl App {
     fn setup(&mut self, i: usize, qh: &QueueHandle<App>) {
         let s = &mut self.surfs[i];
         let (lw, lh) = s.logical;
-        if lw == 0 || lh == 0 {
-            return;
-        }
-        let (pw, ph, scale) = match (s.frac, &s.viewport) {
-            (Some(f), Some(vp)) => {
+        let frac = s.frac.filter(|_| s.viewport.is_some());
+        // No size yet (or a degenerate one): wait for the next configure.
+        let Some(((pw, ph), scale)) = layout::buffer((lw, lh), frac, s.int_scale) else { return };
+        match (frac, &s.viewport) {
+            (Some(_), Some(vp)) => {
                 vp.set_destination(lw as i32, lh as i32);
                 s.layer.wl_surface().set_buffer_scale(1);
-                (((lw * f) as f32 / 120.0).round() as u32, ((lh * f) as f32 / 120.0).round() as u32, f as f32 / 120.0)
             }
-            _ => {
-                let k = s.int_scale.max(1);
-                s.layer.wl_surface().set_buffer_scale(k);
-                (lw * k as u32, lh * k as u32, k as f32)
-            }
-        };
+            _ => s.layer.wl_surface().set_buffer_scale(s.int_scale.max(1)),
+        }
         // Big outputs get RGB565 buffers when allowed: half the memory, and
         // glyph colours only carry 5 bits a channel anyway.
         let rgb565_ok = self.shm.formats().contains(&wl_shm::Format::Rgb565);
@@ -273,8 +269,7 @@ impl App {
         }
         // Looks fill the screen at the configured cell size; clips bring their own grid.
         let d = &self.cfg.display;
-        let cols = ((pw as f32 / (d.cell_width.max(2) as f32 * scale)) as usize).max(4);
-        let rows = ((ph as f32 / (d.cell_height.max(2) as f32 * scale)) as usize).max(2);
+        let (cols, rows) = layout::grid((pw, ph), scale, (d.cell_width, d.cell_height));
         let keep = match (&s.scene, &self.spec) {
             (Some(sc), Spec::Look(_)) => sc.cols() == cols && sc.rows() == rows,
             (Some(_), Spec::Clip(_)) => true,
@@ -446,7 +441,16 @@ impl LayerShellHandler for App {
     }
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
         let Some(i) = self.surfs.iter().position(|s| &s.layer == layer) else { return };
-        let size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        // A 0 in a configure means "client decides". We anchor to every edge,
+        // so take the output's logical size then; if that isn't known yet,
+        // keep waiting rather than setting up a 1x1 (or 0x0) surface.
+        let mut size = cfg.new_size;
+        if size.0 == 0 || size.1 == 0 {
+            match self.outputs.info(&self.surfs[i].output).and_then(|o| o.logical_size) {
+                Some((w, h)) if w > 0 && h > 0 => size = (w as u32, h as u32),
+                _ => return,
+            }
+        }
         if size != self.surfs[i].logical || self.surfs[i].pool.is_none() {
             self.surfs[i].logical = size;
             self.setup(i, qh);

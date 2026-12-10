@@ -9,4 +9,6 @@ license = "MIT"
 lunascii = { path = "..", default-features = false }
 eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
 toml = { version = "1", default-features = false, features = ["display", "serde"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
 winit = { version = "0.30", default-features = false, features = ["x11"] }

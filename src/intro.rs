@@ -1,5 +1,7 @@
-//! The start-up sequence: one of six intros, each drawn in characters and
-//! tinted with the picture's own palette, ending on the wallpaper.
+//! The start-up sequence: two or three of six intros chained back to back
+//! (or a single one), all drawn in characters and tinted with the picture's
+//! own palette, ending on the wallpaper. Each intro but the last stops short
+//! of the full picture and cross-dissolves, cell by cell, into the next.
 //!
 //! * **rain**     – character rain, then coarse blocks scramble and lock onto
 //!   the picture rippling outward, and a sweep refines them to fine cells
@@ -26,13 +28,17 @@ pub const KINDS: [&str; 6] = ["rain", "bloom", "scanline", "decode", "dissolve",
 #[serde(default)]
 pub struct IntroConfig {
     pub enabled: bool,
-    /// "random" (a different intro on each start) or one of [`KINDS`].
+    /// "random" (2 or 3 intros chained, a new pick on each start),
+    /// "random-one" (one random intro), one of [`KINDS`] (always that one),
+    /// a comma-separated list such as "rain,decode,bloom" (that sequence), or
+    /// "off".
     pub style: String,
     /// Multiplies every intro's speed (2.0 plays it twice as fast).
     pub speed: f32,
-    /// Seconds for bloom, scanline, decode, dissolve and cascade.
+    /// Seconds for the whole intro, chained or single.
     pub length: f32,
-    /// The rain intro's stages, in seconds.
+    /// The rain intro's stages, in seconds (their proportions are kept when
+    /// rain plays as part of a sequence).
     pub rain: f32,
     pub assemble: f32,
     pub full: f32,
@@ -55,7 +61,7 @@ impl Default for IntroConfig {
             enabled: true,
             style: "random".into(),
             speed: 1.0,
-            length: 3.0,
+            length: 5.0,
             rain: 0.9,
             assemble: 1.2,
             full: 0.25,
@@ -134,23 +140,51 @@ impl IntroConfig {
         out
     }
 
-    /// The intro to play: `style` when it names one, otherwise one picked by
-    /// `seed`. None when intros are off.
-    pub fn kind(&self, seed: u32) -> Option<Kind> {
-        if !self.enabled || self.style.eq_ignore_ascii_case("off") {
-            return None;
+    /// The intros to play, in order: what `style` names, or 2–3 different
+    /// ones picked by `seed`. Empty when intros are off.
+    pub fn sequence(&self, seed: u32) -> Vec<Kind> {
+        let style = self.style.trim().to_ascii_lowercase();
+        if !self.enabled || style == "off" || style == "none" {
+            return Vec::new();
         }
-        Some(Kind::parse(&self.style).unwrap_or_else(|| {
-            let i = (hash3(seed as i32, 77, 5) * KINDS.len() as f32) as usize;
-            Kind::parse(KINDS[i.min(KINDS.len() - 1)]).unwrap()
-        }))
+        let pick = |salt: i32, from: &[Kind]| from[((hash3(seed as i32, 77, salt) * from.len() as f32) as usize).min(from.len() - 1)];
+        let all: Vec<Kind> = KINDS.iter().filter_map(|k| Kind::parse(k)).collect();
+        if style == "random-one" || style == "single" {
+            return vec![pick(5, &all)];
+        }
+        let listed: Vec<Kind> = style.split([',', ' ', '>']).filter(|w| !w.is_empty()).filter_map(Kind::parse).collect();
+        if !listed.is_empty() {
+            return listed;
+        }
+        // random: 2 or 3 different intros
+        let n = if hash3(seed as i32, 78, 1) < 0.5 { 2 } else { 3 };
+        let mut left = all;
+        let mut out = Vec::new();
+        for i in 0..n {
+            let k = pick(10 + i, &left);
+            left.retain(|x| *x != k);
+            out.push(k);
+        }
+        out
     }
 
-    /// Length of an intro in seconds.
+    /// The first intro of the sequence (for previews of one intro).
+    pub fn kind(&self, seed: u32) -> Option<Kind> {
+        self.sequence(seed).first().copied()
+    }
+
+    /// Seconds the whole intro takes.
+    pub fn total_length(&self) -> f32 {
+        let l = if self.length.is_finite() { self.length } else { 5.0 };
+        l.clamp(0.5, 20.0) * self.k()
+    }
+
+    /// Natural length of one intro in seconds: its own timeline, which a
+    /// sequence stretches to fit.
     pub fn length_of(&self, kind: Kind) -> f32 {
         match kind {
-            Kind::Rain => self.times()[4],
-            _ => self.length.clamp(0.5, 10.0) * self.k(),
+            Kind::Rain => self.times()[4].max(0.5),
+            _ => 3.0 * self.k(),
         }
     }
 
@@ -643,6 +677,97 @@ fn brightest(target: &Grid) -> (f32, f32) {
     best.1
 }
 
+/// Intros played back to back over [`IntroConfig::total_length`].
+///
+/// With n intros, each gets an equal share. All but the first start 20 %
+/// into their own timeline (past their empty opening) and all but the last
+/// stop at 80 % (before the full picture), and around each hand-over the two
+/// cross-dissolve cell by cell, so the picture keeps building up.
+pub struct Sequence {
+    parts: Vec<Intro>,
+    length: f32,
+    spare: Grid,
+}
+
+/// Share of a segment spent cross-dissolving into the next one.
+const OVERLAP: f32 = 0.35;
+
+impl Sequence {
+    pub fn new(target: &Grid, ramp: &[u8], cfg: &IntroConfig, kinds: &[Kind]) -> Sequence {
+        Sequence {
+            parts: kinds.iter().map(|&k| Intro::new(target, ramp, cfg, k)).collect(),
+            length: cfg.total_length(),
+            spare: Grid::new(target.cols, target.rows),
+        }
+    }
+    pub fn length(&self) -> f32 {
+        self.length
+    }
+    pub fn kinds(&self) -> Vec<Kind> {
+        self.parts.iter().map(|p| p.kind()).collect()
+    }
+
+    /// Where part `i` is active, and the part of its own timeline it plays.
+    fn window(&self, i: usize) -> (f32, f32, f32, f32) {
+        let n = self.parts.len();
+        let d = self.length / n as f32;
+        let x = d * OVERLAP;
+        let start = if i == 0 { 0.0 } else { i as f32 * d - x / 2.0 };
+        let end = if i + 1 == n { self.length } else { (i + 1) as f32 * d + x / 2.0 };
+        let p0 = if i == 0 { 0.0 } else { 0.2 };
+        let p1 = if i + 1 == n { 1.0 } else { 0.8 };
+        (start, end, p0, p1)
+    }
+
+    fn render_part(&mut self, i: usize, t: f32, out: &mut Grid) {
+        let (start, end, p0, p1) = self.window(i);
+        let p = p0 + (p1 - p0) * ((t - start) / (end - start).max(1e-3)).clamp(0.0, 1.0);
+        let part = &mut self.parts[i];
+        // stay just inside the part's own timeline, so it keeps drawing
+        let tt = (p * part.length()).min(part.length() * 0.9999);
+        part.render(tt, out);
+    }
+
+    /// Draws the sequence at `t` seconds. Returns false once it is over.
+    pub fn render(&mut self, t: f32, out: &mut Grid) -> bool {
+        if t >= self.length || self.parts.is_empty() {
+            return false;
+        }
+        let n = self.parts.len();
+        let d = self.length / n as f32;
+        let x = d * OVERLAP;
+        let i = ((t / d) as usize).min(n - 1);
+        // the hand-over nearest t, if t is inside its cross-dissolve
+        let (a, b, f) = if i + 1 < n && t > (i + 1) as f32 * d - x / 2.0 {
+            (i, i + 1, (t - ((i + 1) as f32 * d - x / 2.0)) / x)
+        } else if i > 0 && t < i as f32 * d + x / 2.0 {
+            (i - 1, i, (t - (i as f32 * d - x / 2.0)) / x)
+        } else {
+            self.render_part(i, t, out);
+            return true;
+        };
+        let mut spare = std::mem::replace(&mut self.spare, Grid::new(0, 0));
+        if spare.cols != out.cols || spare.rows != out.rows {
+            spare = Grid::new(out.cols, out.rows);
+        }
+        self.render_part(a, t, out);
+        self.render_part(b, t, &mut spare);
+        let f = ease(f.clamp(0.0, 1.0));
+        let cols = out.cols;
+        for (k, (o, s)) in out.cells.iter_mut().zip(&spare.cells).enumerate() {
+            // A blotchy dissolve decided per 4x4 tile: rain's coarse blocks
+            // (up to 4x4, aligned) then always come from one side whole.
+            let (tx, ty) = ((k % cols) / 4, (k / cols) / 4);
+            let th = 0.7 * noise(tx as f32 * 0.35 + 41.0, ty as f32 * 0.7) + 0.3 * hash3(tx as i32, ty as i32, 4);
+            if th < f {
+                *o = *s;
+            }
+        }
+        self.spare = spare;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +890,54 @@ mod tests {
             assert!(same as f32 > 0.9 * t.cells.len() as f32, "{name}: {same}");
             assert!(!intro.render(intro.length(), &mut out));
         }
+    }
+
+    #[test]
+    fn random_sequences_chain_2_or_3_different_intros_over_4_to_6_seconds() {
+        let cfg = IntroConfig::default();
+        assert!((4.0..=6.0).contains(&cfg.total_length()));
+        let mut lens = std::collections::HashSet::new();
+        let mut firsts = std::collections::HashSet::new();
+        for seed in 0..300 {
+            let seq = cfg.sequence(seed);
+            assert!((2..=3).contains(&seq.len()), "{seq:?}");
+            let set: std::collections::HashSet<_> = seq.iter().collect();
+            assert_eq!(set.len(), seq.len(), "no repeats: {seq:?}");
+            lens.insert(seq.len());
+            firsts.insert(seq[0]);
+        }
+        assert_eq!(lens.len(), 2);
+        assert_eq!(firsts.len(), 6, "any intro can open");
+        let fixed = IntroConfig { style: "rain, decode, bloom".into(), ..Default::default() };
+        assert_eq!(fixed.sequence(9), vec![Kind::Rain, Kind::Decode, Kind::Bloom]);
+        let one = IntroConfig { style: "random-one".into(), ..Default::default() };
+        assert!((0..50).all(|s| one.sequence(s).len() == 1));
+        assert_eq!(IntroConfig { style: "scanline".into(), ..Default::default() }.sequence(3), vec![Kind::Scanline]);
+    }
+
+    #[test]
+    fn a_sequence_builds_up_continuously_and_ends_on_the_picture() {
+        let t = target();
+        let cfg = IntroConfig { style: "rain,decode,bloom".into(), ..Default::default() };
+        let kinds = cfg.sequence(1);
+        let mut seq = Sequence::new(&t, &indices(DEFAULT_RAMP), &cfg, &kinds);
+        assert_eq!(seq.kinds(), kinds);
+        let mut out = Grid::new(t.cols, t.rows);
+        let (mut tt, mut changed, mut last) = (0.0, 0, out.clone());
+        let mut matching = Vec::new();
+        while tt < seq.length() {
+            assert!(seq.render(tt, &mut out));
+            changed += (out != last) as usize;
+            last = out.clone();
+            matching.push(out.cells.iter().zip(&t.cells).filter(|(a, b)| a.g == b.g).count() as f32 / t.cells.len() as f32);
+            tt += 1.0 / 30.0;
+        }
+        assert!(changed > 100, "animates all the way ({changed} changed frames)");
+        // never a full picture before the end: the parts hand over before resolving
+        let n = matching.len();
+        assert!(matching[..n * 3 / 5].iter().all(|&m| m < 0.98), "{:?}", &matching[..n * 3 / 5]);
+        assert!(matching[n - 2] > 0.9);
+        assert!(!seq.render(seq.length(), &mut out));
     }
 
     #[test]

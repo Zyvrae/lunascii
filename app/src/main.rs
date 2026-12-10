@@ -2,14 +2,15 @@
 //! and exits completely when its window closes; the wallpaper player runs
 //! on its own and is only started, stopped or restarted from here.
 
-mod live;
+mod previews;
 mod theme;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
-use live::{scene_key, Live};
 use lunascii::config::{self, Config};
 use lunascii::scene::Spec;
 use lunascii::{clip, convert, daemon, glyphs, intro, looks};
+use previews::{Anim, Source, Stills, CARD_PX};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,16 +36,43 @@ struct Job {
     result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
 }
 
+/// A preview the pointer is over this frame: the one to animate.
+struct Hover {
+    id: String,
+    spec: Spec,
+    out: (u32, u32),
+    intro: bool,
+}
+
+/// What `--fps` shows.
+#[derive(Default)]
+struct FpsStats {
+    frames: VecDeque<Instant>,
+    uploaded: u64,
+    upload_rate: VecDeque<(Instant, u64)>,
+}
+
 struct App {
     cfg: Config,
     saved: Config,
+    /// The settings previews are drawn with: `cfg`, debounced while a slider moves.
+    view_cfg: Config,
+    cfg_changed: Option<Instant>,
     page: Page,
     library: Vec<Item>,
     looks: Vec<Item>,
     selected: Spec,
-    preview: Option<Live>,
-    /// Card thumbnails by spec string: still for clips, animated for looks.
-    thumbs: Vec<(String, Live)>,
+    stills: Stills,
+    anim: Option<Anim>,
+    hover: Option<Hover>,
+    /// Bumped by a click on the big preview: replays the intro.
+    replay: u32,
+    fps: Option<FpsStats>,
+    /// LUNASCII_APP_HOVER=x,y: treat that point (in points) as hovered, to
+    /// measure an animating preview where no pointer can be simulated.
+    fake_hover: Option<egui::Pos2>,
+    /// Whether files can be dropped on the window (X11 only).
+    drops: bool,
     jobs: Vec<Job>,
     message: Option<(String, bool, Instant)>,
     running: Option<i32>,
@@ -91,30 +119,49 @@ fn rss_mib(pid: i32) -> Option<f32> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, page: Page, select: Option<String>, files: Vec<PathBuf>) -> App {
+    fn new(cc: &eframe::CreationContext, page: Page, select: Option<String>, files: Vec<PathBuf>, fps: bool, drops: bool) -> App {
         theme::install(&cc.egui_ctx);
         let cfg = Config::load().unwrap_or_else(|e| {
             eprintln!("lunascii-app: {e}; using defaults");
             Config::default()
         });
-        let looks =
-            looks::LOOKS.iter().map(|(n, _, d)| Item { spec: Spec::Look(n), name: spec_name(&Spec::Look(n)), meta: (*d).to_owned() }).collect();
+        let looks = looks::LOOKS
+            .iter()
+            .map(|(n, _, d)| Item { spec: Spec::Look(n), name: spec_name(&Spec::Look(n)), meta: (*d).to_owned() })
+            .collect();
         let library = scan_library();
         let current = cfg.wallpaper.current.as_deref().and_then(|s| Spec::parse(s).ok());
         let selected = select
-            .and_then(|s| library.iter().map(|i: &Item| &i.spec).find(|sp| spec_name(sp).eq_ignore_ascii_case(&s)).cloned().or_else(|| Spec::parse(&s).ok()))
+            .and_then(|s| {
+                library
+                    .iter()
+                    .map(|i: &Item| &i.spec)
+                    .find(|sp| spec_name(sp).eq_ignore_ascii_case(&s))
+                    .cloned()
+                    .or_else(|| Spec::parse(&s).ok())
+            })
             .or(current)
             .or_else(|| library.first().map(|i| i.spec.clone()))
             .unwrap_or(Spec::Look("aurora"));
         let mut app = App {
             saved: cfg.clone(),
+            view_cfg: cfg.clone(),
             cfg,
+            cfg_changed: None,
             page,
             library,
             looks,
             selected,
-            preview: None,
-            thumbs: Vec::new(),
+            stills: Stills::new(&cc.egui_ctx),
+            anim: None,
+            hover: None,
+            replay: 0,
+            fps: fps.then(FpsStats::default),
+            drops,
+            fake_hover: std::env::var("LUNASCII_APP_HOVER").ok().and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some(pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+            }),
             jobs: Vec::new(),
             message: None,
             running: daemon::running(),
@@ -226,27 +273,128 @@ impl App {
         }
     }
 
-    /// The texture of a card thumbnail, created on first use.
-    fn thumb(&mut self, ctx: &egui::Context, spec: &Spec, w: u32, h: u32, animate: bool) -> (egui::TextureId, Option<f32>) {
-        let key = spec.to_config_string();
-        let skey = scene_key(&self.cfg, false);
-        let i = match self.thumbs.iter().position(|(k, l)| *k == key && l.key() == skey && l.size() == (w, h)) {
-            Some(i) => i,
-            None => {
-                self.thumbs.retain(|(k, _)| *k != key);
-                match Live::new(spec, &self.cfg, w, h, false) {
-                    Ok(l) => {
-                        self.thumbs.push((key.clone(), l));
-                        self.thumbs.len() - 1
-                    }
-                    Err(_) => return (egui::TextureId::default(), None),
-                }
+    /// Draws the preview of `spec` into `rect`: its cached still, or the
+    /// live animation while the pointer is over it. `out` is the texture size.
+    #[allow(clippy::too_many_arguments)]
+    fn preview(&mut self, ui: &Ui, rect: Rect, slot: &str, spec: &Spec, out: (u32, u32), hovered: bool, intro: bool) {
+        let ctx = ui.ctx().clone();
+        let radius = if out == CARD_PX { 6 } else { RADIUS };
+        let hovered = hovered || self.fake_hover.is_some_and(|p| rect.contains(p));
+        ui.painter().rect_filled(rect, CornerRadius::same(radius), Color32::BLACK);
+        let id = format!("{slot}|{}|{}x{}|{}", spec.to_config_string(), out.0, out.1, if intro { self.replay } else { 0 });
+        let mut tex = None;
+        if hovered {
+            self.hover = Some(Hover { id: id.clone(), spec: spec.clone(), out, intro });
+            if let Some(a) = self.anim.as_mut().filter(|a| a.id == id) {
+                tex = a.texture(&ctx);
             }
-        };
-        let l = &mut self.thumbs[i].1;
-        l.set_tone(&self.cfg);
-        l.set_paused(!animate);
-        l.tick(ctx, &format!("thumb:{key}"))
+        }
+        // Each preview keeps its own fallback still: slot plus spec.
+        let persist = !ui.ctx().input(|i| i.pointer.any_down());
+        let still = self.stills.get(&format!("{slot}:{}", spec.to_config_string()), spec, &self.view_cfg, out, persist);
+        if still.is_some() {
+            self.stills.prepare(spec, &self.view_cfg);
+        }
+        match tex.or(still) {
+            Some(t) => {
+                egui::Image::from_texture(egui::load::SizedTexture::new(t, rect.size())).corner_radius(radius).paint_at(ui, rect);
+            }
+            None if self.stills.failed(spec, &self.view_cfg, out) => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Can't preview this", regular(13.0), TEXT2);
+            }
+            None => {}
+        }
+    }
+
+    /// Starts or stops the hover animation to match what the pointer is over.
+    fn sync_animation(&mut self, ctx: &egui::Context) {
+        let want = self.hover.take();
+        match (want, self.anim.as_ref()) {
+            (None, Some(_)) => self.anim = None,
+            (Some(h), a) if a.is_none_or(|a| a.id != h.id) => {
+                let cfg = self.view_cfg.clone();
+                let source = if h.intro {
+                    Source::Build { spec: h.spec.clone(), cfg: Box::new(cfg.clone()), intro: true }
+                } else {
+                    match self.stills.take_prepared(&h.spec, &cfg) {
+                        Some((scene, t)) => {
+                            self.stills.used(&h.spec, &cfg);
+                            Source::Ready(Box::new(scene), t)
+                        }
+                        None => Source::Build { spec: h.spec.clone(), cfg: Box::new(cfg.clone()), intro: false },
+                    }
+                };
+                self.anim = Some(Anim::start(h.id, source, &cfg, h.out, ctx));
+            }
+            _ => {}
+        }
+        if self.anim.as_ref().is_some_and(|a| a.failed()) {
+            self.anim = None;
+        }
+    }
+
+    /// Lets previews follow the settings: at once for a click, a typed value
+    /// or a released slider, and at most every 100 ms while a slider is dragged.
+    fn debounce(&mut self, ctx: &egui::Context) {
+        let differs = toml::to_string(&self.cfg).ok() != toml::to_string(&self.view_cfg).ok();
+        if !differs {
+            self.cfg_changed = None;
+            return;
+        }
+        let since = *self.cfg_changed.get_or_insert_with(Instant::now);
+        let wait = Duration::from_millis(100);
+        // A held button means a slider is being dragged right now.
+        if !ctx.input(|i| i.pointer.any_down()) || since.elapsed() >= wait {
+            self.view_cfg = self.cfg.clone();
+            self.cfg_changed = None;
+            self.anim = None;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(wait - since.elapsed());
+        }
+    }
+
+    fn fps_overlay(&mut self, ctx: &egui::Context, cpu: Option<f32>) {
+        let Some(f) = &mut self.fps else { return };
+        let now = Instant::now();
+        f.frames.push_back(now);
+        while f.frames.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
+            f.frames.pop_front();
+        }
+        let up = previews::UPLOADED.load(Ordering::Relaxed);
+        f.upload_rate.push_back((now, up));
+        while f.upload_rate.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(1)) {
+            f.upload_rate.pop_front();
+        }
+        let per_s = up - f.upload_rate.front().map_or(up, |(_, u)| *u);
+        f.uploaded = up;
+        let dt =
+            if f.frames.len() >= 2 { (f.frames[f.frames.len() - 1] - f.frames[f.frames.len() - 2]).as_secs_f32() * 1000.0 } else { 0.0 };
+        let text = format!(
+            "{} fps · frame every {:.1} ms · CPU {:.2} ms/frame · upload {:.0} KB/s · {}",
+            f.frames.len(),
+            dt,
+            cpu.unwrap_or(0.0) * 1000.0,
+            per_s as f32 / 1024.0,
+            match &self.anim {
+                Some(a) => match a.start_latency() {
+                    (Some(d), prep) =>
+                        format!("animating (first frame {:.1} ms{})", d.as_secs_f32() * 1000.0, if prep { ", preloaded" } else { "" }),
+                    (None, _) => "animating".into(),
+                },
+                None => "idle".into(),
+            }
+        );
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("fps-overlay")));
+        let r = ctx.content_rect();
+        let g = p.layout_no_wrap(text, egui::FontId::monospace(12.0), Color32::from_rgb(0xA8, 0xFF, 0xB8));
+        let pos = pos2(r.right() - g.size().x - 14.0, r.top() + 8.0);
+        p.rect_filled(
+            Rect::from_min_size(pos - vec2(6.0, 4.0), g.size() + vec2(12.0, 8.0)),
+            CornerRadius::same(6),
+            Color32::from_black_alpha(200),
+        );
+        p.galley(pos, g, Color32::WHITE);
     }
 
     // ------------------------------------------------------------- layout --
@@ -281,7 +429,13 @@ impl App {
                     ui.painter().rect_filled(rect, CornerRadius::same(6), if on { HOVER } else { CARD });
                 }
                 let live = applied.as_ref() == Some(&it.spec);
-                let col = if live { ACCENT } else if on { TEXT } else { TEXT2 };
+                let col = if live {
+                    ACCENT
+                } else if on {
+                    TEXT
+                } else {
+                    TEXT2
+                };
                 ui.painter().text(rect.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, regular(13.5), col);
                 if live {
                     ui.painter().circle_filled(rect.right_center() - vec2(12.0, 0.0), 3.5, ACCENT);
@@ -291,7 +445,7 @@ impl App {
                 }
             }
             if self.library.is_empty() {
-                ui.label(RichText::new("Drop a video or photo on the window to add one.").color(TEXT2).size(12.5));
+                ui.label(RichText::new("Add a video or photo from the Library page.").color(TEXT2).size(12.5));
             }
         });
         if let Some(s) = pick {
@@ -300,7 +454,6 @@ impl App {
     }
 
     fn now_bar(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
         let spec = self.selected.clone();
         let h = ui.available_height();
         let applied = self.applied();
@@ -310,10 +463,10 @@ impl App {
             // left: what is selected
             let left = ui.available_width() / 3.0;
             ui.allocate_ui_with_layout(vec2(left, h), Layout::left_to_right(Align::Center), |ui| {
-                let (tid, _) = self.thumb(&ctx, &spec, 224, 126, false);
                 let (r, _) = ui.allocate_exact_size(vec2(100.0, 56.0), Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(6), CARD);
-                egui::Image::from_texture(egui::load::SizedTexture::new(tid, r.size())).corner_radius(6).paint_at(ui, r);
+                if let Some(t) = self.stills.get("now", &spec, &self.view_cfg, CARD_PX, !ui.ctx().input(|i| i.pointer.any_down())) {
+                    egui::Image::from_texture(egui::load::SizedTexture::new(t, r.size())).corner_radius(6).paint_at(ui, r);
+                }
                 ui.vertical(|ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new(spec_name(&spec)).font(semibold(15.0)).color(TEXT));
@@ -338,7 +491,11 @@ impl App {
                 let c = r.center();
                 if self.running.is_some() {
                     for dx in [-4.5, 4.5] {
-                        ui.painter().rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(4.0, 14.0)), CornerRadius::same(1), Color32::BLACK);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(c + vec2(dx, 0.0), vec2(4.0, 14.0)),
+                            CornerRadius::same(1),
+                            Color32::BLACK,
+                        );
                     }
                 } else {
                     let pts = vec![c + vec2(-4.0, -8.0), c + vec2(-4.0, 8.0), c + vec2(9.0, 0.0)];
@@ -359,7 +516,11 @@ impl App {
             // right: apply
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                if ui.add(Pill::primary("Apply").enabled(dirty || self.running.is_none())).on_hover_text("Save settings and show this as your wallpaper").clicked() {
+                if ui
+                    .add(Pill::primary("Apply").enabled(dirty || self.running.is_none()))
+                    .on_hover_text("Save settings and show this as your wallpaper")
+                    .clicked()
+                {
                     self.apply();
                 }
                 if let Some((m, err, at)) = &self.message {
@@ -379,44 +540,31 @@ impl App {
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let share = if self.page == Page::Settings { 0.34 } else { 0.56 };
-        let h = (w * 9.0 / 16.0).min(ui.ctx().content_rect().height() * share).max(180.0);
+        let h = (w * 9.0 / 16.0).min(ctx.content_rect().height() * share).max(180.0);
         let w = h * 16.0 / 9.0;
         let ppp = ctx.pixels_per_point();
-        let (pw, ph) = ((w * ppp) as u32, (h * ppp) as u32);
-        let want = scene_key(&self.cfg, true);
-        let rebuild = match &self.preview {
-            Some(p) => p.spec != self.selected || p.key() != want || p.size() != (pw, ph),
-            None => true,
-        };
-        if rebuild {
-            self.preview = Live::new(&self.selected, &self.cfg, pw, ph, true).ok();
-        }
+        // Round the texture size so small window resizes reuse the same still.
+        let snap = |v: f32| ((v * ppp / 16.0).round() as u32 * 16).max(64);
+        let out = (snap(w), snap(h));
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), Color32::BLACK);
-        if let Some(p) = &mut self.preview {
-            p.set_tone(&self.cfg);
-            let (tid, next) = p.tick(&ctx, "preview");
-            egui::Image::from_texture(egui::load::SizedTexture::new(tid, rect.size())).corner_radius(RADIUS).paint_at(ui, rect);
-            if let Some(n) = next {
-                ctx.request_repaint_after(Duration::from_secs_f32(n.max(0.004)));
-            }
-            if resp.on_hover_text("Click to replay the intro").clicked() {
-                self.preview = None;
-            }
-        } else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Can't preview this", regular(14.0), TEXT2);
+        let hovered = resp.hovered();
+        let spec = self.selected.clone();
+        let intro = self.replay > 0;
+        self.preview(ui, rect, "big", &spec, out, hovered, intro);
+        if resp.on_hover_text("Hover to play · click to replay the intro").clicked() {
+            self.replay += 1;
+        }
+        if !hovered && self.replay > 0 && self.anim.is_none() {
+            self.replay = 0;
         }
     }
 
-    fn cards(&mut self, ui: &mut Ui, items: Vec<(Spec, String, String)>, animate: bool) {
-        let ctx = ui.ctx().clone();
+    fn cards(&mut self, ui: &mut Ui, items: Vec<(Spec, String, String)>) {
         let applied = self.applied();
         let gap = 16.0;
         let n = ((ui.available_width() + gap) / (220.0 + gap)).floor().max(1.0) as usize;
         let cw = (ui.available_width() - gap * (n - 1) as f32) / n as f32;
         let th = (cw - 24.0) * 9.0 / 16.0;
-        let ppp = ctx.pixels_per_point();
-        let mut next_repaint: Option<f32> = None;
         for row in items.chunks(n) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -430,12 +578,7 @@ impl App {
                     }
                     let tr = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(cw - 24.0, th));
                     if ui.is_rect_visible(tr) {
-                        let (tid, nx) = self.thumb(&ctx, spec, (tr.width() * ppp) as u32, (tr.height() * ppp) as u32, animate);
-                        ui.painter().rect_filled(tr, CornerRadius::same(6), Color32::BLACK);
-                        egui::Image::from_texture(egui::load::SizedTexture::new(tid, tr.size())).corner_radius(6).paint_at(ui, tr);
-                        if let Some(nx) = nx {
-                            next_repaint = Some(next_repaint.map_or(nx, |a| a.min(nx)).max(1.0 / 15.0));
-                        }
+                        self.preview(ui, tr, "card", spec, CARD_PX, resp.hovered(), false);
                     }
                     let ty = tr.bottom() + 12.0;
                     ui.painter().text(pos2(rect.left() + 12.0, ty), egui::Align2::LEFT_TOP, name, semibold(14.5), TEXT);
@@ -454,9 +597,6 @@ impl App {
             });
             ui.add_space(gap - 10.0);
         }
-        if let Some(n) = next_repaint {
-            ctx.request_repaint_after(Duration::from_secs_f32(n));
-        }
     }
 
     fn library_page(&mut self, ui: &mut Ui) {
@@ -471,7 +611,8 @@ impl App {
                         self.flash("No file chooser found (zenity or kdialog): drop the file on the window instead", true);
                     }
                 }
-                ui.label(RichText::new("or drop a video or photo anywhere").size(12.5).color(TEXT2));
+                let hint = if self.drops { "or drop a video or photo anywhere" } else { "drag and drop: start with --x11" };
+                ui.label(RichText::new(hint).size(12.5).color(TEXT2));
             });
         });
         ui.add_space(6.0);
@@ -487,7 +628,11 @@ impl App {
                 });
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().rect_filled(r, CornerRadius::same(2), HOVER);
-                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * p.clamp(0.0, 1.0), 4.0)), CornerRadius::same(2), ACCENT);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(r.min, vec2(r.width() * p.clamp(0.0, 1.0), 4.0)),
+                    CornerRadius::same(2),
+                    ACCENT,
+                );
             });
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -497,13 +642,18 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
                     ui.label(RichText::new("Nothing here yet").font(semibold(18.0)).color(TEXT));
-                    ui.label(RichText::new("Drop a video or photo on this window and it becomes a live ASCII wallpaper.").color(TEXT2));
+                    ui.label(
+                        RichText::new(
+                            "Add a video or photo (Add file…, or drop it here with --x11) and it becomes a live ASCII wallpaper.",
+                        )
+                        .color(TEXT2),
+                    );
                     ui.add_space(24.0);
                 });
             });
         }
         let items = self.library.iter().map(|i| (i.spec.clone(), i.name.clone(), i.meta.clone())).collect();
-        self.cards(ui, items, false);
+        self.cards(ui, items);
     }
 
     fn looks_page(&mut self, ui: &mut Ui) {
@@ -511,7 +661,7 @@ impl App {
         ui.label(RichText::new("Generative wallpapers that need no file.").color(TEXT2));
         ui.add_space(6.0);
         let items = self.looks.iter().map(|i| (i.spec.clone(), i.name.clone(), i.meta.clone())).collect();
-        self.cards(ui, items, true);
+        self.cards(ui, items);
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
@@ -561,7 +711,10 @@ impl App {
             });
             row(ui, "Cell size", "Looks and new imports", &mut |ui| {
                 let mut w = cfg.display.cell_width as f32;
-                if ui.add(egui::Slider::new(&mut w, 4.0..=16.0).step_by(1.0).custom_formatter(|v, _| format!("{v:.0} × {:.0} px", v * 2.0))).changed() {
+                if ui
+                    .add(egui::Slider::new(&mut w, 4.0..=16.0).step_by(1.0).custom_formatter(|v, _| format!("{v:.0} × {:.0} px", v * 2.0)))
+                    .changed()
+                {
                     cfg.display.cell_width = w as u32;
                     cfg.display.cell_height = w as u32 * 2;
                     cfg.convert.cell_width = cfg.display.cell_width;
@@ -582,7 +735,8 @@ impl App {
             row(ui, "", "", &mut |ui| {
                 if ui.add(Pill::secondary("Reset colours")).clicked() {
                     let d = config::Config::default().display;
-                    (cfg.display.brightness, cfg.display.contrast, cfg.display.saturation, cfg.display.tint) = (d.brightness, d.contrast, d.saturation, d.tint);
+                    (cfg.display.brightness, cfg.display.contrast, cfg.display.saturation, cfg.display.tint) =
+                        (d.brightness, d.contrast, d.saturation, d.tint);
                 }
             });
         });
@@ -591,18 +745,34 @@ impl App {
                 toggle(ui, &mut cfg.intro.enabled);
             });
             if cfg.intro.enabled {
-                row(ui, "Animation", "", &mut |ui| {
-                    let mut opts: Vec<(&str, &str)> = vec![("random", "Random")];
-                    opts.extend(intro::KINDS.iter().map(|k| (*k, *k)));
-                    let label = |k: &str| {
+                row(ui, "Animation", "2–3 intros chained, different every start", &mut |ui| {
+                    let mut opts: Vec<(String, String)> =
+                        vec![("random".into(), "Random sequence".into()), ("random-one".into(), "Random single".into())];
+                    let cap = |k: &str| {
                         let mut c = k.chars();
                         c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
                     };
-                    egui::ComboBox::from_id_salt("intro").width(220.0).selected_text(label(&cfg.intro.style)).show_ui(ui, |ui| {
-                        for (k, _) in &opts {
-                            ui.selectable_value(&mut cfg.intro.style, (*k).to_string(), label(k));
+                    opts.extend(intro::KINDS.iter().map(|k| (k.to_string(), format!("{} only", cap(k)))));
+                    let cur = cfg.intro.style.trim().to_ascii_lowercase();
+                    let label = match opts.iter().find(|(k, _)| *k == cur || (cur == "single" && k == "random-one")) {
+                        Some((_, l)) => l.clone(),
+                        // a fixed chain from the config file, e.g. "rain, decode, bloom"
+                        None => {
+                            let kinds = cfg.intro.sequence(0);
+                            let fixed = kinds.iter().map(|k| cap(k.name())).collect::<Vec<_>>().join(" → ");
+                            let fixed = if fixed.is_empty() { "Random sequence".to_string() } else { fixed };
+                            opts.push((cur.clone(), fixed.clone()));
+                            fixed
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("intro").width(240.0).selected_text(label).show_ui(ui, |ui| {
+                        for (k, l) in &opts {
+                            ui.selectable_value(&mut cfg.intro.style, k.clone(), l);
                         }
                     });
+                });
+                row(ui, "Length", "Whole intro, in seconds", &mut |ui| {
+                    ui.add(egui::Slider::new(&mut cfg.intro.length, 2.0..=8.0).step_by(0.5).suffix(" s"));
                 });
                 row(ui, "Colours", "", &mut |ui| {
                     segmented(ui, &mut cfg.intro.rain_palette, &[("wallpaper", "From the wallpaper"), ("green", "Green")]);
@@ -613,14 +783,23 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Changes show in the preview right away. Apply saves them and restarts the wallpaper.").size(12.5).color(TEXT2));
+        ui.label(
+            RichText::new("Changes show in the preview right away. Apply saves them and restarts the wallpaper.").size(12.5).color(TEXT2),
+        );
     }
 }
 
 /// A file chooser from the desktop, if one is installed.
 fn pick_file() -> Option<PathBuf> {
     let tries: [(&str, &[&str]); 2] = [
-        ("zenity", &["--file-selection", "--title=Add a video or photo", "--file-filter=Media | *.mp4 *.mkv *.webm *.mov *.gif *.png *.jpg *.jpeg *.webp *.bmp *.luna"]),
+        (
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Add a video or photo",
+                "--file-filter=Media | *.mp4 *.mkv *.webm *.mov *.gif *.png *.jpg *.jpeg *.webp *.bmp *.luna",
+            ],
+        ),
         ("kdialog", &["--getopenfilename", ".", "video/* image/*"]),
     ];
     for (cmd, args) in tries {
@@ -657,9 +836,10 @@ fn nav_icon(ui: &Ui, page: Page, c: egui::Pos2, col: Color32) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.stills.ingest(&ctx);
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for p in dropped {
@@ -680,30 +860,46 @@ impl eframe::App for App {
             .resizable(false)
             .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(Margin { left: 16, right: 16, top: 20, bottom: 12 }))
             .show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 0 })).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                let title = match self.page {
-                    Page::Library => "Library",
-                    Page::Looks => "Looks",
-                    Page::Settings => "Settings",
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).font(semibold(30.0)).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(spec_name(&self.selected)).font(semibold(14.0)).color(TEXT2));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 0 }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    let title = match self.page {
+                        Page::Library => "Library",
+                        Page::Looks => "Looks",
+                        Page::Settings => "Settings",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).font(semibold(30.0)).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(spec_name(&self.selected)).font(semibold(14.0)).color(TEXT2));
+                        });
                     });
+                    ui.add_space(10.0);
+                    self.big_preview(ui);
+                    ui.add_space(22.0);
+                    match self.page {
+                        Page::Library => self.library_page(ui),
+                        Page::Looks => self.looks_page(ui),
+                        Page::Settings => self.settings_page(ui),
+                    }
+                    ui.add_space(24.0);
                 });
-                ui.add_space(10.0);
-                self.big_preview(ui);
-                ui.add_space(22.0);
-                match self.page {
-                    Page::Library => self.library_page(ui),
-                    Page::Looks => self.looks_page(ui),
-                    Page::Settings => self.settings_page(ui),
-                }
-                ui.add_space(24.0);
             });
-        });
+        let busy_before = self.anim.is_some() || self.cfg_changed.is_some();
+        self.debounce(&ctx);
+        self.sync_animation(&ctx);
+        if busy_before && self.anim.is_none() && self.cfg_changed.is_none() {
+            // Back to idle: give freed preview buffers back to the system.
+            // SAFETY: malloc_trim only releases free heap pages.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        self.fps_overlay(&ctx, frame.info().cpu_usage);
+        if std::env::var_os("LUNASCII_APP_DEBUG_REPAINT").is_some() {
+            eprintln!("{:?} {:?}", Instant::now(), ctx.repaint_causes());
+        }
         if hovering {
             let r = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("lunascii-drop-overlay")));
@@ -714,11 +910,34 @@ impl eframe::App for App {
     }
 }
 
+const HELP: &str = "\
+lunascii-app [OPTIONS] [FILE...]
+
+Opens the lunascii settings. Files given are converted into the library.
+
+  --page library|looks|settings   page to open on
+  --select NAME                   wallpaper or look to select
+  --wayland                       open as a native Wayland window (the default
+                                  on Wayland: sharp at fractional scales)
+  --x11                           open through X11/XWayland, where files can be
+                                  dragged onto the window (winit can't receive
+                                  drops on native Wayland yet)
+  --fps                           show frame rate, CPU time per frame and GPU
+                                  upload rate in the top-right corner";
+
 fn main() -> eframe::Result<()> {
+    // libxkbcommon logs an error when the locale has no Compose table (common
+    // with LANG=C or minimal locales). It's harmless: only dead-key compose
+    // sequences are affected. Keep it quiet unless asked for.
+    if std::env::var_os("XKB_LOG_LEVEL").is_none() {
+        std::env::set_var("XKB_LOG_LEVEL", "critical");
+    }
     let mut page = Page::Library;
     let mut select = None;
     let mut files = Vec::new();
     let mut wayland = false;
+    let mut x11 = false;
+    let mut fps = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -731,8 +950,10 @@ fn main() -> eframe::Result<()> {
             }
             "--select" => select = args.next(),
             "--wayland" => wayland = true,
+            "--x11" => x11 = true,
+            "--fps" => fps = true,
             "-h" | "--help" => {
-                println!("lunascii-app [--page library|looks|settings] [--select NAME] [--wayland] [FILE...]\n\nOpens the lunascii settings. Files given are converted into the library.\nOn Wayland desktops with XWayland the window opens through X11, where\ndrag and drop of files works; --wayland opens it natively instead.");
+                println!("{HELP}");
                 return Ok(());
             }
             f => files.push(PathBuf::from(f)),
@@ -747,13 +968,15 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    // Winit can't take file drops on Wayland yet; XWayland can.
-    let x11 = !wayland && std::env::var_os("DISPLAY").is_some() && std::env::var_os("LUNASCII_APP_WAYLAND").is_none();
+    // Native Wayland by default (sharp at fractional scales); X11 when asked
+    // (file drops) or when there is no Wayland session.
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let x11 = !wayland && (x11 || std::env::var_os("LUNASCII_APP_X11").is_some() || !on_wayland) && std::env::var_os("DISPLAY").is_some();
     if x11 {
         options.event_loop_builder = Some(Box::new(|b| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             b.with_x11();
         }));
     }
-    eframe::run_native("lunascii", options, Box::new(move |cc| Ok(Box::new(App::new(cc, page, select, files)))))
+    eframe::run_native("lunascii", options, Box::new(move |cc| Ok(Box::new(App::new(cc, page, select, files, fps, x11)))))
 }

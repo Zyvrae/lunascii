@@ -118,7 +118,9 @@ impl Widget for Pill<'_> {
         let (fill, fg, stroke) = match (self.primary, self.enabled) {
             (true, true) => (if hovered { Color32::from_rgb(0xC0, 0xCC, 0xFF) } else { ACCENT }, ON_ACCENT, Stroke::NONE),
             (true, false) => (HOVER, TEXT2, Stroke::NONE),
-            (false, _) => (Color32::TRANSPARENT, if self.enabled { TEXT } else { TEXT2 }, Stroke::new(1.0, if hovered { TEXT } else { TEXT2 })),
+            (false, _) => {
+                (Color32::TRANSPARENT, if self.enabled { TEXT } else { TEXT2 }, Stroke::new(1.0, if hovered { TEXT } else { TEXT2 }))
+            }
         };
         let rect = if hovered && self.primary { rect.expand(1.0) } else { rect };
         ui.painter().rect(rect, r, fill, stroke, StrokeKind::Inside);

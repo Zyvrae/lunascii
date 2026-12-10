@@ -37,13 +37,17 @@ pub struct Display {
     /// Buffer format: "auto" (RGB565 from about 1440p up, to stay
     /// light), "xrgb8888" or "rgb565".
     pub pixel_format: String,
-    /// "colour" (glyphs in colour over a darkened tint of the same colour, so
-    /// the picture reads even where glyphs are sparse), "classic" (coloured
-    /// glyphs on the plain background) or "mono" (the foreground colour).
+    /// "classic" (glyphs in their own colour, glowing on the plain black
+    /// background), "colour" (glyphs over a darkened tint of the same colour,
+    /// photo-like) or "mono" (the foreground colour).
     pub style: String,
-    /// In "colour" style, how bright the cell backgrounds are, as a share of
-    /// the cell's own colour.
+    /// How bright cell backgrounds are in the "colour" style, as a share of
+    /// the cell's own colour. "classic" and "mono" always use the plain
+    /// background (a tint of 0).
     pub tint: f32,
+    /// Cells darker than this luminance (0..1) are left empty, so the picture
+    /// floats out of black. 0 draws every cell.
+    pub black: f32,
     /// Glyphs for clips, darkest first, replacing the ones a clip was
     /// converted with: a preset name (see `glyphs::PRESETS`) or the glyphs
     /// themselves. Empty keeps the clip's own.
@@ -62,12 +66,13 @@ impl Default for Display {
             background: "#000000".into(),
             foreground: "#c8d0c8".into(),
             pixel_format: "auto".into(),
-            style: "colour".into(),
+            style: "classic".into(),
             tint: 0.3,
+            black: 0.15,
             charset: String::new(),
-            brightness: 1.05,
+            brightness: 1.4,
             contrast: 1.15,
-            saturation: 1.25,
+            saturation: 1.3,
         }
     }
 }
@@ -171,6 +176,14 @@ pub fn data_dir() -> PathBuf {
         .join("lunascii")
 }
 
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".cache"))
+        .join("lunascii")
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
@@ -254,17 +267,26 @@ impl Config {
     pub fn mono(&self) -> bool {
         self.display.style.eq_ignore_ascii_case("mono")
     }
+    fn colour_style(&self) -> bool {
+        let s = &self.display.style;
+        s.eq_ignore_ascii_case("colour") || s.eq_ignore_ascii_case("color")
+    }
     /// Background tint for clips: zero unless the style is "colour".
     pub fn tint(&self) -> f32 {
-        let s = &self.display.style;
-        if s.eq_ignore_ascii_case("colour") || s.eq_ignore_ascii_case("color") {
-            if self.display.tint.is_finite() {
-                self.display.tint.clamp(0.0, 1.0)
-            } else {
-                0.3
-            }
-        } else {
-            0.0
+        match self.display.tint {
+            _ if !self.colour_style() => 0.0,
+            t if t.is_finite() => t.clamp(0.0, 1.0),
+            _ => 0.3,
+        }
+    }
+    /// How clip cells are drawn, from the display settings.
+    pub fn cell_style(&self) -> crate::clip::CellStyle {
+        let b = self.display.black;
+        crate::clip::CellStyle {
+            mono: self.foreground(),
+            tint: self.tint(),
+            lift: self.colour_style(),
+            black: if b.is_finite() { b.clamp(0.0, 0.9) } else { 0.15 },
         }
     }
     pub fn tone(&self) -> Tone {
@@ -295,7 +317,13 @@ mod tests {
     }
     #[test]
     fn tone_defaults_are_bright_and_saturated() {
-        let t = Config::default().tone();
+        let c = Config::default();
+        assert_eq!(c.display.style, "classic");
+        assert_eq!(c.tint(), 0.0, "classic: plain black behind the glyphs");
+        let s = c.cell_style();
+        assert!(!s.lift && s.black == 0.15);
+        let t = c.tone();
+        assert_eq!((t.brightness, t.saturation), (1.4, 1.3));
         assert!(t.brightness > 1.0 && t.contrast > 1.0 && t.saturation > 1.0);
         assert!(t.mono.is_none());
         let m: Config = toml::from_str("[display]\nstyle = \"mono\"\nbrightness = -4.0\n").unwrap();
@@ -305,7 +333,10 @@ mod tests {
     #[test]
     fn v1_files_get_new_defaults_and_saves_keep_only_changes() {
         // what v0.1 wrote: every key, old defaults included
-        let v1 = toml::to_string(&Config::default()).unwrap().replace("cell_width = 6", "cell_width = 8").replace("cell_height = 12", "cell_height = 16")
+        let v1 = toml::to_string(&Config::default())
+            .unwrap()
+            .replace("cell_width = 6", "cell_width = 8")
+            .replace("cell_height = 12", "cell_height = 16")
             + "\n";
         let v1 = v1.replace("still_rescramble = false", "still_rescramble = true");
         let c = Config::from_toml(&v1).unwrap();

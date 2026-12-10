@@ -287,22 +287,34 @@ impl Clip {
     }
 
     /// Writes the current frame into a grid of the clip's size. Mono clips
-    /// draw in `mono`. With `tint` > 0 every cell of a colour clip gets a
-    /// background of its own colour darkened to that share of its value.
-    pub fn to_grid(&self, grid: &mut Grid, mono: [u8; 3], tint: f32) {
+    /// draw in `style.mono`; colour clips are drawn as `style` says.
+    pub fn to_grid(&self, grid: &mut Grid, style: &CellStyle) {
         let top = self.ramp_glyphs.len() - 1;
         let source = self.header.version >= 2;
         let dtop = self.density.saturating_sub(1).max(1) as f32;
+        let space = self.ramp_glyphs[0];
         for (i, (cell, &lv)) in grid.cells.iter_mut().zip(self.levels()).enumerate() {
-            let g = self.ramp_glyphs[(lv as usize).min(top)];
+            let mut g = self.ramp_glyphs[(lv as usize).min(top)];
+            // How bright the cell is, 0..1: its source colour's luma, or the
+            // level for mono and v1 clips (edge glyphs count as bright).
+            let level = if (lv as usize) < self.density { (lv as f32).min(dtop) / dtop } else { 1.0 };
             *cell = match self.rgb(i) {
-                None => Cell::new(g, mono),
+                None => {
+                    if level < style.black {
+                        g = space;
+                    }
+                    Cell::new(g, style.mono)
+                }
                 Some(c) => {
-                    let fg = if source { glyph_colour(c) } else { c };
+                    let lum = if source { (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32) / 255.0 } else { level };
+                    if lum < style.black {
+                        g = space;
+                    }
+                    let fg = if source && style.lift { glyph_colour(c) } else { c };
                     let mut cell = Cell::new(g, fg);
-                    if tint > 0.0 {
+                    if style.tint > 0.0 {
                         // v1 stored lifted colours: estimate the source from the level.
-                        let k = if source { tint } else { tint * (0.25 + 0.75 * (lv as f32).min(dtop) / dtop) };
+                        let k = if source { style.tint } else { style.tint * (0.25 + 0.75 * level) };
                         cell.bg = darken(c, k);
                     }
                     cell
@@ -310,6 +322,27 @@ impl Clip {
             };
         }
     }
+}
+
+/// How a clip's cells are drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellStyle {
+    /// Glyph colour of mono clips.
+    pub mono: [u8; 3],
+    /// Cell backgrounds: this share of the cell's colour (0: the screen background).
+    pub tint: f32,
+    /// Lift dark glyph colours toward full value ("colour" style, where the
+    /// tinted background carries the picture). Off, glyphs keep the source
+    /// colour and the painter's tone boosts it, so they glow on black.
+    pub lift: bool,
+    /// Cells darker than this (luma, 0..1) become spaces, so the picture
+    /// floats out of black.
+    pub black: f32,
+}
+
+impl CellStyle {
+    /// Source colours, no background, no cut-off.
+    pub const PLAIN: CellStyle = CellStyle { mono: [200, 208, 200], tint: 0.0, lift: false, black: 0.0 };
 }
 
 /// The colour a glyph is drawn in. A glyph covers only part of its cell, so
@@ -391,7 +424,7 @@ mod tests {
         clip.seek(1).unwrap();
         assert!(clip.rgb(0).is_none());
         let mut g = Grid::new(7, 3);
-        clip.to_grid(&mut g, [1, 2, 3], 0.0);
+        clip.to_grid(&mut g, &CellStyle { mono: [1, 2, 3], ..CellStyle::PLAIN });
         assert_eq!(g.cells[3].g, glyphs::g('#'));
         assert_eq!(g.cells[1].g, glyphs::g('.'));
         assert_eq!(g.cells[0].rgb, [1, 2, 3]);

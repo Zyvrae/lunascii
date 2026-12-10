@@ -1,6 +1,5 @@
 //! lunascii: turn any video or photo into a live ASCII wallpaper.
 
-
 use clap::{Args, Parser, Subcommand};
 use lunascii::config::{self, Config};
 use lunascii::scene::Spec;
@@ -61,7 +60,8 @@ enum Cmd {
         /// Content frame to render (counted after the intro)
         #[arg(long, default_value_t = 0)]
         frame: u32,
-        /// Render an intro: rain, bloom, scanline, decode, dissolve, cascade
+        /// Render an intro: rain, bloom, scanline, decode, dissolve, cascade,
+        /// a chain such as rain,decode,bloom, or random
         #[arg(long)]
         intro: Option<String>,
         /// How far into the intro to render, 0 to 1
@@ -249,7 +249,14 @@ fn main_inner() -> Result<(), String> {
             let spec = Spec::parse(&what)?;
             let intro = match intro.as_deref() {
                 None => None,
-                Some(s) => Some(intro::Kind::parse(s).ok_or_else(|| format!("unknown intro {s:?} ({})", intro::KINDS.join(", ")))?),
+                Some(s) => {
+                    let words: Vec<&str> = s.split([',', ' ', '>']).filter(|w| !w.is_empty()).collect();
+                    let special = matches!(s.trim(), "random" | "random-one" | "single");
+                    if !special && (words.is_empty() || words.iter().any(|w| intro::Kind::parse(w).is_none())) {
+                        return Err(format!("unknown intro {s:?} (random, random-one, or a list of: {})", intro::KINDS.join(", ")));
+                    }
+                    Some(s.to_string())
+                }
             };
             if !(0.0..=1.0).contains(&at) {
                 return Err("--at must be between 0 and 1".into());

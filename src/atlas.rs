@@ -22,6 +22,8 @@ pub struct Atlas {
 }
 
 impl Atlas {
+    /// An atlas for `w × h` boxes. Sizes below 1 are raised to 1, so a
+    /// degenerate cell still gets a (tiny) mask instead of an empty one.
     pub fn new(w: u32, h: u32) -> Atlas {
         Atlas { w: w.max(1), h: h.max(1), masks: vec![None; glyphs::count()] }
     }
@@ -54,7 +56,8 @@ fn metrics() -> (f32, f32, f32) {
 
 /// Rasterises one character into a w×h coverage mask.
 pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
-    let mut m = vec![0u8; (w * h) as usize];
+    let (w, h) = (w.max(1), h.max(1));
+    let mut m = vec![0u8; (w as usize) * (h as usize)];
     if ch == ' ' {
         return m;
     }
@@ -70,7 +73,10 @@ pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
     // bolder than a font sized to its full line height.
     let sy = h as f32 * 0.96 / (top - bottom);
     let sx = (w as f32 / adv).min(sy * 1.15);
-    let scale = PxScale { x: sx * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0), y: sy * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0) };
+    let scale = PxScale {
+        x: sx * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0),
+        y: sy * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0),
+    };
     let ox = (w as f32 - adv * sx) / 2.0;
     let baseline = (h as f32 - (top - bottom) * sy) / 2.0 + top * sy;
     let glyph = id.with_scale_and_position(scale, ab_glyph::point(ox, baseline));
@@ -87,7 +93,13 @@ pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
     m
 }
 
-fn fill(m: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, v: u8) {
+/// Fills the rectangle [x0, x1) × [y0, y1) of a `w`-wide mask, clipped to
+/// the mask: coordinates may be negative or past the edge (tiny cells).
+fn fill(m: &mut [u8], w: u32, x0: i64, y0: i64, x1: i64, y1: i64, v: u8) {
+    let w = w as i64;
+    let h = m.len() as i64 / w.max(1);
+    let (x0, x1) = (x0.clamp(0, w), x1.clamp(0, w));
+    let (y0, y1) = (y0.clamp(0, h), y1.clamp(0, h));
     for y in y0..y1 {
         for x in x0..x1 {
             let i = (y * w + x) as usize;
@@ -98,27 +110,30 @@ fn fill(m: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, v: u8) {
 
 /// Draws block, shade and box glyphs. Returns false for anything else.
 fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
-    let (hw, hh) = (w / 2, h / 2);
+    // Signed from here on: offsets around the centre may go below zero in
+    // tiny cells, and `fill` clips them.
+    let (wi, hi) = (w as i64, h as i64);
+    let (hw, hh) = (wi / 2, hi / 2);
     let quad = |m: &mut [u8], bits: u8| {
         if bits & 1 != 0 {
             fill(m, w, 0, 0, hw, hh, 255)
         }
         if bits & 2 != 0 {
-            fill(m, w, hw, 0, w, hh, 255)
+            fill(m, w, hw, 0, wi, hh, 255)
         }
         if bits & 4 != 0 {
-            fill(m, w, 0, hh, hw, h, 255)
+            fill(m, w, 0, hh, hw, hi, 255)
         }
         if bits & 8 != 0 {
-            fill(m, w, hw, hh, w, h, 255)
+            fill(m, w, hw, hh, wi, hi, 255)
         }
     };
     match ch {
-        '█' => fill(m, w, 0, 0, w, h, 255),
-        '▀' => fill(m, w, 0, 0, w, hh, 255),
-        '▄' => fill(m, w, 0, hh, w, h, 255),
-        '▌' => fill(m, w, 0, 0, hw, h, 255),
-        '▐' => fill(m, w, hw, 0, w, h, 255),
+        '█' => fill(m, w, 0, 0, wi, hi, 255),
+        '▀' => fill(m, w, 0, 0, wi, hh, 255),
+        '▄' => fill(m, w, 0, hh, wi, hi, 255),
+        '▌' => fill(m, w, 0, 0, hw, hi, 255),
+        '▐' => fill(m, w, hw, 0, wi, hi, 255),
         '░' | '▒' | '▓' => {
             // A fine dither, like a terminal's shade blocks.
             let on = match ch {
@@ -160,31 +175,31 @@ fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
                 '┴' => (1, 1, 1, 0),
                 _ => (1, 1, 1, 1),
             };
-            let t = (w / 8).max(1);
+            let t = (wi / 8).max(1);
             let (x0, x1) = (hw - t / 2, hw - t / 2 + t);
             let (y0, y1) = (hh - t / 2, hh - t / 2 + t);
             if arms.0 == 1 {
                 fill(m, w, 0, y0, x1, y1, 255)
             }
             if arms.1 == 1 {
-                fill(m, w, x0, y0, w, y1, 255)
+                fill(m, w, x0, y0, wi, y1, 255)
             }
             if arms.2 == 1 {
                 fill(m, w, x0, 0, x1, y1, 255)
             }
             if arms.3 == 1 {
-                fill(m, w, x0, y0, x1, h, 255)
+                fill(m, w, x0, y0, x1, hi, 255)
             }
         }
         '═' | '║' => {
-            let t = (w / 10).max(1);
-            let gap = (w / 5).max(2);
+            let t = (wi / 10).max(1);
+            let gap = (wi / 5).max(2);
             if ch == '═' {
-                fill(m, w, 0, hh - gap / 2 - t, w, hh - gap / 2, 255);
-                fill(m, w, 0, hh + gap / 2, w, hh + gap / 2 + t, 255);
+                fill(m, w, 0, hh - gap / 2 - t, wi, hh - gap / 2, 255);
+                fill(m, w, 0, hh + gap / 2, wi, hh + gap / 2 + t, 255);
             } else {
-                fill(m, w, hw - gap / 2 - t, 0, hw - gap / 2, h, 255);
-                fill(m, w, hw + gap / 2, 0, hw + gap / 2 + t, h, 255);
+                fill(m, w, hw - gap / 2 - t, 0, hw - gap / 2, hi, 255);
+                fill(m, w, hw + gap / 2, 0, hw + gap / 2 + t, hi, 255);
             }
         }
         '╭' | '╮' | '╯' | '╰' | '╱' | '╲' => {
@@ -266,6 +281,16 @@ mod tests {
         assert_eq!(top[19 * 10], 0);
         for ch in "╭╮╯╰╱╲─│┼═║░▒▓▙▟".chars() {
             assert!(rasterise(ch, 10, 20).iter().any(|&v| v > 0), "{ch} is empty");
+        }
+    }
+    #[test]
+    fn every_glyph_rasterises_at_any_size_even_degenerate() {
+        // 1x1 used to underflow in the double-line glyphs (hh - gap/2 - t).
+        for (w, h) in [(0, 0), (1, 1), (1, 2), (2, 1), (2, 3), (3, 6), (4, 3), (5, 10), (7, 15), (6, 12), (12, 24)] {
+            let mut a = Atlas::new(w, h);
+            for g in 0..glyphs::count() as u8 {
+                assert_eq!(a.mask(g).len(), (w.max(1) * h.max(1)) as usize, "{:?} at {w}x{h}", glyphs::char_of(g));
+            }
         }
     }
     #[test]

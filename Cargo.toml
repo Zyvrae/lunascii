@@ -11,6 +11,8 @@ categories = ["command-line-utilities", "multimedia"]
 
 [workspace]
 members = ["app"]
+# `cargo build --release` at the root builds both lunascii and lunascii-app.
+default-members = [".", "app"]
 
 [features]
 default = ["wayland"]

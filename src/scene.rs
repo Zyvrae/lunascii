@@ -1,10 +1,10 @@
 //! What one surface shows over time: the intro, then a clip or a look.
 
-use crate::clip::Clip;
+use crate::clip::{CellStyle, Clip};
 use crate::config::Config;
 use crate::glyphs::{self, indices, DEFAULT_RAMP};
 use crate::grid::Grid;
-use crate::intro::{rescramble, session_seed, Intro, RESCRAMBLE_SLOT, SCRAMBLE};
+use crate::intro::{rescramble, session_seed, Sequence, RESCRAMBLE_SLOT, SCRAMBLE};
 use crate::looks::{self, Look};
 use std::path::{Path, PathBuf};
 
@@ -36,13 +36,13 @@ impl Spec {
 }
 
 enum Content {
-    Clip { clip: Box<Clip>, mono: [u8; 3], tint: f32 },
+    Clip { clip: Box<Clip>, style: CellStyle },
     Look(Box<dyn Look>),
 }
 
 pub struct Scene {
     content: Content,
-    intro: Option<Intro>,
+    intro: Option<Sequence>,
     intro_len: f32,
     grid: Grid,
     still: bool,
@@ -66,11 +66,10 @@ impl Scene {
                 let (c, r) = (clip.header.cols as usize, clip.header.rows as usize);
                 let mut g = Grid::new(c, r);
                 clip.seek(0)?;
-                let mono = cfg.foreground();
-                let tint = cfg.tint();
-                clip.to_grid(&mut g, mono, tint);
+                let style = cfg.cell_style();
+                clip.to_grid(&mut g, &style);
                 let ramp = clip.ramp_glyphs.clone();
-                (Content::Clip { clip: Box::new(clip), mono, tint }, g, ramp)
+                (Content::Clip { clip: Box::new(clip), style }, g, ramp)
             }
             Spec::Look(name) => {
                 let mut look = looks::make(name, cols.max(4), rows.max(2), &cfg.look.options()).expect("canonical look");
@@ -81,7 +80,8 @@ impl Scene {
         };
         let still = matches!(&content, Content::Clip { clip, .. } if clip.frames() == 1);
         let first = grid.clone();
-        let intro = cfg.intro.kind(session_seed()).map(|k| Intro::new(&first, &ramp, &cfg.intro, k));
+        let kinds = cfg.intro.sequence(session_seed());
+        let intro = (!kinds.is_empty()).then(|| Sequence::new(&first, &ramp, &cfg.intro, &kinds));
         if intro.is_some() {
             grid.clear();
         }
@@ -105,6 +105,17 @@ impl Scene {
     }
     pub fn grid(&self) -> &Grid {
         &self.grid
+    }
+    /// Seconds of content before it loops: a clip's length, `None` for
+    /// looks (endless) and stills.
+    pub fn content_length(&self) -> Option<f32> {
+        match &self.content {
+            Content::Clip { clip, .. } if !self.still => Some(clip.frames() as f32 / clip.header.fps),
+            _ => None,
+        }
+    }
+    pub fn is_still(&self) -> bool {
+        self.still
     }
     pub fn intro_length(&self) -> f32 {
         self.intro_len
@@ -145,14 +156,14 @@ impl Scene {
         }
         let tc = (t - self.intro_len).max(0.0);
         match &mut self.content {
-            Content::Clip { clip, mono, tint } => {
+            Content::Clip { clip, style } => {
                 if self.still {
                     self.grid.cells.copy_from_slice(&self.first.cells);
                     rescramble(&mut self.grid, t, self.still_rate, &self.scramble);
                 } else {
                     let i = (tc * clip.header.fps).floor() as u64 % clip.frames() as u64;
                     clip.seek(i as u32)?;
-                    clip.to_grid(&mut self.grid, *mono, *tint);
+                    clip.to_grid(&mut self.grid, style);
                 }
             }
             Content::Look(l) => l.update(tc, &mut self.grid),

@@ -16,7 +16,7 @@ mod tvstatic;
 
 pub use matrix::MatrixRain;
 
-pub trait Look {
+pub trait Look: Send {
     /// Renders the look at time `t` (seconds since it started) into `grid`.
     /// Times only move forward.
     fn update(&mut self, t: f32, grid: &mut Grid);
