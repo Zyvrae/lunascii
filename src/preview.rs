@@ -1,0 +1,59 @@
+//! Headless rendering to PNG, for testing without a compositor.
+
+use crate::config::Config;
+use crate::grid::Cell;
+use crate::intro::Stage;
+use crate::render::Painter;
+use crate::scene::{Scene, Spec};
+use std::path::Path;
+
+pub struct PreviewOptions {
+    pub width: u32,
+    pub height: u32,
+    /// Content frame to show (after the intro).
+    pub frame: u32,
+    /// Show the middle of an intro stage instead of a content frame.
+    pub stage: Option<Stage>,
+    /// Show the timeline at this many seconds since start (intro included).
+    pub time: Option<f32>,
+}
+
+/// Renders one frame and returns it as RGB pixels.
+pub fn render(spec: &Spec, cfg: &Config, o: &PreviewOptions) -> Result<image::RgbImage, String> {
+    let mut cfg = cfg.clone();
+    let want_intro = o.stage.is_some() || o.time.is_some();
+    cfg.intro.enabled = cfg.intro.enabled && want_intro;
+    if o.stage.is_some() {
+        cfg.intro.enabled = true;
+    }
+    let cols = (o.width / cfg.display.cell_width.max(2)).max(4) as usize;
+    let rows = (o.height / cfg.display.cell_height.max(2)).max(2) as usize;
+    let mut scene = Scene::new(spec, cols, rows, &cfg).map_err(|e| e.to_string())?;
+    let target = match (o.stage, o.time) {
+        (Some(s), _) => cfg.intro.middle_of(s),
+        (None, Some(t)) => t,
+        // A content frame: step at the content's own rate.
+        (None, None) => scene.intro_length() + o.frame as f32 * scene.interval(scene.intro_length() + 1e-3),
+    };
+    // Step there at the scene's pace so stateful looks (fire) evolve normally.
+    let mut t = 0.0f32;
+    while t < target {
+        scene.update(t).map_err(|e| e.to_string())?;
+        t += scene.interval(t).min(target - t).max(1e-4);
+    }
+    scene.update(target).map_err(|e| e.to_string())?;
+    let mut painter = Painter::new(o.width, o.height, scene.cols(), scene.rows(), cfg.background());
+    let mut canvas = vec![0u32; (o.width * o.height) as usize];
+    let mut drawn = vec![Cell::INVALID; scene.cols() * scene.rows()];
+    painter.paint(&mut canvas, o.width as usize, scene.grid(), &mut drawn, &mut Vec::new());
+    let mut img = image::RgbImage::new(o.width, o.height);
+    for (p, &c) in img.pixels_mut().zip(&canvas) {
+        p.0 = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    }
+    Ok(img)
+}
+
+pub fn write(spec: &Spec, cfg: &Config, o: &PreviewOptions, out: &Path) -> Result<(), String> {
+    let img = render(spec, cfg, o)?;
+    img.save(out).map_err(|e| format!("{}: {e}", out.display()))
+}

@@ -1,0 +1,225 @@
+//! Glyph rasterisation. Letters come from the bundled JetBrains Mono; block,
+//! shade and box-drawing glyphs are drawn procedurally so they tile seamlessly
+//! whatever the cell's aspect. Each glyph is rasterised once per cell size
+//! into an 8-bit coverage mask.
+
+use crate::glyphs;
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use std::sync::OnceLock;
+
+pub static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+pub fn font() -> &'static FontRef<'static> {
+    static F: OnceLock<FontRef<'static>> = OnceLock::new();
+    F.get_or_init(|| FontRef::try_from_slice(FONT_BYTES).expect("bundled font parses"))
+}
+
+/// Coverage masks for every glyph at one box size, rasterised on first use.
+pub struct Atlas {
+    pub w: u32,
+    pub h: u32,
+    masks: Vec<Option<Box<[u8]>>>,
+}
+
+impl Atlas {
+    pub fn new(w: u32, h: u32) -> Atlas {
+        Atlas { w: w.max(1), h: h.max(1), masks: vec![None; glyphs::count()] }
+    }
+
+    pub fn mask(&mut self, g: u8) -> &[u8] {
+        let (w, h) = (self.w, self.h);
+        let slot = &mut self.masks[g as usize % glyphs::count()];
+        slot.get_or_insert_with(|| rasterise(glyphs::char_of(g), w, h).into_boxed_slice())
+    }
+}
+
+/// Rasterises one character into a w×h coverage mask.
+pub fn rasterise(ch: char, w: u32, h: u32) -> Vec<u8> {
+    let mut m = vec![0u8; (w * h) as usize];
+    if ch == ' ' {
+        return m;
+    }
+    if procedural(ch, w, h, &mut m) {
+        return m;
+    }
+    let font = font();
+    let id = font.glyph_id(ch);
+    let adv = font.h_advance_unscaled(font.glyph_id('M'));
+    let height = font.height_unscaled();
+    // The largest size at which the advance fits the width and the line the height.
+    let px = (h as f32).min(w as f32 * height / adv);
+    let scale = PxScale::from(px);
+    let sf = font.as_scaled(scale);
+    let ox = (w as f32 - sf.h_advance(font.glyph_id('M'))) / 2.0;
+    let baseline = (h as f32 - (sf.ascent() - sf.descent())) / 2.0 + sf.ascent();
+    let glyph = id.with_scale_and_position(scale, ab_glyph::point(ox, baseline));
+    if let Some(og) = font.outline_glyph(glyph) {
+        let b = og.px_bounds();
+        og.draw(|x, y, c| {
+            let (px, py) = (b.min.x as i32 + x as i32, b.min.y as i32 + y as i32);
+            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                let i = (py as u32 * w + px as u32) as usize;
+                m[i] = m[i].max((c.clamp(0.0, 1.0) * 255.0) as u8);
+            }
+        });
+    }
+    m
+}
+
+fn fill(m: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, v: u8) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * w + x) as usize;
+            m[i] = m[i].max(v);
+        }
+    }
+}
+
+/// Draws block, shade and box glyphs. Returns false for anything else.
+fn procedural(ch: char, w: u32, h: u32, m: &mut [u8]) -> bool {
+    let (hw, hh) = (w / 2, h / 2);
+    let quad = |m: &mut [u8], bits: u8| {
+        if bits & 1 != 0 { fill(m, w, 0, 0, hw, hh, 255) }
+        if bits & 2 != 0 { fill(m, w, hw, 0, w, hh, 255) }
+        if bits & 4 != 0 { fill(m, w, 0, hh, hw, h, 255) }
+        if bits & 8 != 0 { fill(m, w, hw, hh, w, h, 255) }
+    };
+    match ch {
+        '█' => fill(m, w, 0, 0, w, h, 255),
+        '▀' => fill(m, w, 0, 0, w, hh, 255),
+        '▄' => fill(m, w, 0, hh, w, h, 255),
+        '▌' => fill(m, w, 0, 0, hw, h, 255),
+        '▐' => fill(m, w, hw, 0, w, h, 255),
+        '░' | '▒' | '▓' => {
+            // A fine dither, like a terminal's shade blocks.
+            let on = match ch { '░' => 1, '▒' => 2, _ => 3 };
+            for y in 0..h {
+                for x in 0..w {
+                    let k = ((x & 1) + 2 * (y & 1)) as u8; // 2x2 Bayer
+                    let order = [0u8, 2, 3, 1][k as usize];
+                    let v = if order < on { 255 } else { 40 };
+                    m[(y * w + x) as usize] = v;
+                }
+            }
+        }
+        '▘' => quad(m, 1),
+        '▝' => quad(m, 2),
+        '▖' => quad(m, 4),
+        '▗' => quad(m, 8),
+        '▚' => quad(m, 9),
+        '▞' => quad(m, 6),
+        '▙' => quad(m, 13),
+        '▛' => quad(m, 7),
+        '▜' => quad(m, 11),
+        '▟' => quad(m, 14),
+        '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => {
+            // arms: left, right, up, down
+            let arms = match ch {
+                '─' => (1, 1, 0, 0),
+                '│' => (0, 0, 1, 1),
+                '┌' => (0, 1, 0, 1),
+                '┐' => (1, 0, 0, 1),
+                '└' => (0, 1, 1, 0),
+                '┘' => (1, 0, 1, 0),
+                '├' => (0, 1, 1, 1),
+                '┤' => (1, 0, 1, 1),
+                '┬' => (1, 1, 0, 1),
+                '┴' => (1, 1, 1, 0),
+                _ => (1, 1, 1, 1),
+            };
+            let t = (w / 8).max(1);
+            let (x0, x1) = (hw - t / 2, hw - t / 2 + t);
+            let (y0, y1) = (hh - t / 2, hh - t / 2 + t);
+            if arms.0 == 1 { fill(m, w, 0, y0, x1, y1, 255) }
+            if arms.1 == 1 { fill(m, w, x0, y0, w, y1, 255) }
+            if arms.2 == 1 { fill(m, w, x0, 0, x1, y1, 255) }
+            if arms.3 == 1 { fill(m, w, x0, y0, x1, h, 255) }
+        }
+        '═' | '║' => {
+            let t = (w / 10).max(1);
+            let gap = (w / 5).max(2);
+            if ch == '═' {
+                fill(m, w, 0, hh - gap / 2 - t, w, hh - gap / 2, 255);
+                fill(m, w, 0, hh + gap / 2, w, hh + gap / 2 + t, 255);
+            } else {
+                fill(m, w, hw - gap / 2 - t, 0, hw - gap / 2, h, 255);
+                fill(m, w, hw + gap / 2, 0, hw + gap / 2 + t, h, 255);
+            }
+        }
+        '╭' | '╮' | '╯' | '╰' | '╱' | '╲' => {
+            let t = (w as f32 / 8.0).max(1.0);
+            let (cx, cy) = (hw as f32 + 0.5, hh as f32 + 0.5);
+            let r = cx.min(cy);
+            for y in 0..h {
+                for x in 0..w {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let d = match ch {
+                        '╱' => ((px / w as f32) + (py / h as f32) - 1.0).abs() * (w.min(h) as f32) * 0.9,
+                        '╲' => ((px / w as f32) - (py / h as f32)).abs() * (w.min(h) as f32) * 0.9,
+                        _ => {
+                            // quarter arc joining two arms of the cell's centre lines
+                            let (sx, sy) = match ch { '╭' => (1.0, 1.0), '╮' => (-1.0, 1.0), '╯' => (-1.0, -1.0), _ => (1.0, -1.0) };
+                            let (ax, ay) = (cx + sx * r, cy + sy * r); // arc centre
+                            let (dx, dy) = (px - ax, py - ay);
+                            if dx * sx <= 0.0 && dy * sy <= 0.0 {
+                                ((dx * dx + dy * dy).sqrt() - r).abs()
+                            } else if dx * sx > 0.0 && dy * sy <= 0.0 {
+                                // straight arm along the cell's centre row
+                                if (py - cy).abs() < t && dy * sy <= -r + t { (py - cy).abs() } else { f32::MAX }
+                            } else if dy * sy > 0.0 && dx * sx <= 0.0 {
+                                if (px - cx).abs() < t && dx * sx <= -r + t { (px - cx).abs() } else { f32::MAX }
+                            } else {
+                                f32::MAX
+                            }
+                        }
+                    };
+                    let cov = (t / 2.0 + 0.5 - d).clamp(0.0, 1.0);
+                    m[(y * w + x) as usize] = (cov * 255.0) as u8;
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// How much of a cell each glyph inks, in [0, 1], measured once at 10×20.
+pub fn density() -> &'static [f32] {
+    static D: OnceLock<Vec<f32>> = OnceLock::new();
+    D.get_or_init(|| {
+        (0..glyphs::count() as u8)
+            .map(|g| {
+                let m = rasterise(glyphs::char_of(g), 10, 20);
+                m.iter().map(|&v| v as f32).sum::<f32>() / (255.0 * m.len() as f32)
+            })
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn letters_and_blocks_rasterise() {
+        let at = rasterise('@', 10, 20);
+        assert!(at.iter().filter(|&&v| v > 128).count() > 20);
+        let sp = rasterise(' ', 10, 20);
+        assert!(sp.iter().all(|&v| v == 0));
+        let full = rasterise('█', 9, 17);
+        assert!(full.iter().all(|&v| v == 255));
+        let top = rasterise('▀', 10, 20);
+        assert_eq!(top[0], 255);
+        assert_eq!(top[19 * 10], 0);
+        for ch in "╭╮╯╰╱╲─│┼═║░▒▓▙▟".chars() {
+            assert!(rasterise(ch, 10, 20).iter().any(|&v| v > 0), "{ch} is empty");
+        }
+    }
+    #[test]
+    fn density_orders_the_default_ramp_roughly() {
+        let d = density();
+        let r = crate::glyphs::indices(crate::glyphs::DEFAULT_RAMP);
+        assert_eq!(d[r[0] as usize], 0.0);
+        assert!(d[r[1] as usize] < d[*r.last().unwrap() as usize]);
+        assert!(d[crate::glyphs::g('█') as usize] > 0.99);
+    }
+}

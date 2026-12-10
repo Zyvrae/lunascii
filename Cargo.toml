@@ -1,0 +1,27 @@
+[package]
+name = "lunascii"
+version = "0.1.0"
+edition = "2021"
+description = "Turn any video or photo into a live ASCII wallpaper. Tiny, fast and under 50 MB of RAM."
+license = "MIT"
+repository = "https://github.com/Zyvrae/lunascii"
+readme = "README.md"
+keywords = ["wallpaper", "ascii", "wayland", "hyprland"]
+categories = ["command-line-utilities", "multimedia"]
+
+[dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+zstd = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

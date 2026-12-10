@@ -1,0 +1,274 @@
+//! lunascii: turn any video or photo into a live ASCII wallpaper.
+
+mod atlas;
+mod clip;
+mod config;
+mod convert;
+mod daemon;
+mod glyphs;
+mod grid;
+mod intro;
+mod looks;
+mod preview;
+mod render;
+mod rng;
+mod scene;
+mod wayland;
+
+use clap::{Args, Parser, Subcommand};
+use config::Config;
+use scene::Spec;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "lunascii", version, about = "Turn any video or photo into a live ASCII wallpaper (Wayland, wlr-layer-shell).")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Convert a video or image into a .luna clip
+    Convert {
+        input: PathBuf,
+        /// Output file (default: <input stem>.luna next to the input)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        conv: ConvertArgs,
+    },
+    /// Play a clip or look as the wallpaper (default: the last one set)
+    Run {
+        /// A .luna clip, or look:<name>
+        what: Option<String>,
+        /// Stay in the foreground instead of detaching
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Convert a video or image and make it the wallpaper
+    Set {
+        input: PathBuf,
+        #[arg(long)]
+        foreground: bool,
+        #[command(flatten)]
+        conv: ConvertArgs,
+    },
+    /// Play one of the built-in looks (no input file needed)
+    Look {
+        /// matrix, fire, aurora, plasma, starfield, tunnel, static, glitch, scramble
+        name: Option<String>,
+        /// List the looks
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Stop the running wallpaper
+    Stop,
+    /// Render one frame to a PNG without Wayland
+    Preview {
+        /// A .luna clip, or a look name
+        what: String,
+        /// Content frame to render (counted after the intro)
+        #[arg(long, default_value_t = 0)]
+        frame: u32,
+        /// Render the middle of an intro stage: rain, assemble, full, sweep, hold
+        #[arg(long)]
+        stage: Option<String>,
+        /// Render the timeline at this many seconds since start (intro included)
+        #[arg(long)]
+        time: Option<f32>,
+        #[arg(short, long, default_value = "preview.png")]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+struct ConvertArgs {
+    /// Cell size in pixels, WxH (default 8x16)
+    #[arg(long)]
+    cell: Option<String>,
+    /// Screen size to frame the clip for, WxH (default 1920x1080)
+    #[arg(long)]
+    size: Option<String>,
+    /// Glyph ramp, darkest to brightest
+    #[arg(long)]
+    ramp: Option<String>,
+    /// Store glyphs only, drawn in the configured foreground colour
+    #[arg(long)]
+    mono: bool,
+    /// Frame-rate cap (at most 30)
+    #[arg(long)]
+    fps: Option<f32>,
+    /// Seconds of video to keep (at most 10)
+    #[arg(long)]
+    max_seconds: Option<f32>,
+    /// Don't stretch the clip's brightness range over the ramp
+    #[arg(long)]
+    no_normalize: bool,
+}
+
+fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
+    let (a, b) = s.split_once(['x', 'X']).ok_or_else(|| format!("{s}: expected WxH"))?;
+    let w = a.trim().parse().map_err(|_| format!("{s}: bad width"))?;
+    let h = b.trim().parse().map_err(|_| format!("{s}: bad height"))?;
+    if w == 0 || h == 0 {
+        return Err(format!("{s}: sizes must be positive"));
+    }
+    Ok((w, h))
+}
+
+fn options(cfg: &Config, a: &ConvertArgs) -> Result<convert::Options, String> {
+    let mut o = cfg.convert.options();
+    if let Some(c) = &a.cell {
+        (o.cell_w, o.cell_h) = parse_wxh(c)?;
+    }
+    if let Some(s) = &a.size {
+        (o.target_w, o.target_h) = parse_wxh(s)?;
+    }
+    if let Some(r) = &a.ramp {
+        o.ramp = r.clone();
+    }
+    glyphs::parse_ramp(&o.ramp)?;
+    if a.mono {
+        o.colour = false;
+    }
+    if let Some(f) = a.fps {
+        if !(f > 0.0) {
+            return Err("--fps must be positive".into());
+        }
+        o.fps = f.min(convert::MAX_FPS);
+    }
+    if let Some(m) = a.max_seconds {
+        if !(m > 0.0) {
+            return Err("--max-seconds must be positive".into());
+        }
+        o.max_secs = m.min(convert::MAX_SECS);
+    }
+    if a.no_normalize {
+        o.normalize = false;
+    }
+    Ok(o)
+}
+
+fn do_convert(input: &Path, output: &Path, o: &convert::Options) -> Result<(), String> {
+    let h = convert::convert(input, output, o).map_err(|e| format!("{}: {e}", input.display()))?;
+    let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "wrote {}: {}x{} cells, {} frame{} at {:.2} fps, {}, {:.1} KiB",
+        output.display(),
+        h.cols,
+        h.rows,
+        h.frames,
+        if h.frames == 1 { "" } else { "s" },
+        h.fps,
+        if h.colour { "colour" } else { "mono" },
+        size as f64 / 1024.0
+    );
+    Ok(())
+}
+
+fn play(what: &Spec, foreground: bool, cfg: Config) -> Result<(), String> {
+    if foreground {
+        daemon::stop();
+        daemon::write_pid();
+        let r = wayland::run(what.clone(), cfg);
+        let _ = std::fs::remove_file(daemon::pid_path());
+        r
+    } else {
+        let pid = daemon::spawn(&what.to_config_string())?;
+        eprintln!("lunascii is playing {} (pid {pid}); `lunascii stop` stops it", what.to_config_string());
+        Ok(())
+    }
+}
+
+fn remember(cfg: &mut Config, spec: &Spec) -> Result<(), String> {
+    cfg.wallpaper.current = Some(spec.to_config_string());
+    cfg.save()
+}
+
+fn main_inner() -> Result<(), String> {
+    let cli = Cli::parse();
+    let mut cfg = Config::load()?;
+    match cli.cmd {
+        Cmd::Convert { input, output, conv } => {
+            let o = options(&cfg, &conv)?;
+            let out = output.unwrap_or_else(|| input.with_extension("luna"));
+            do_convert(&input, &out, &o)
+        }
+        Cmd::Run { what, foreground } => {
+            let what = what.or_else(|| cfg.wallpaper.current.clone()).ok_or("nothing to play yet: try `lunascii set <file>` or `lunascii look matrix`")?;
+            let spec = Spec::parse(&what)?;
+            play(&spec, foreground, cfg)
+        }
+        Cmd::Set { input, foreground, conv } => {
+            let spec = if input.extension().is_some_and(|e| e == "luna") {
+                Spec::Clip(std::fs::canonicalize(&input).map_err(|e| format!("{}: {e}", input.display()))?)
+            } else {
+                let o = options(&cfg, &conv)?;
+                let dir = config::data_dir();
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("wallpaper");
+                let out = dir.join(format!("{stem}.luna"));
+                do_convert(&input, &out, &o)?;
+                Spec::Clip(out)
+            };
+            remember(&mut cfg, &spec)?;
+            play(&spec, foreground, cfg)
+        }
+        Cmd::Look { name, list, foreground } => {
+            if list || name.is_none() {
+                for (n, aliases, about) in looks::LOOKS {
+                    let al = if aliases.is_empty() { String::new() } else { format!(" ({})", aliases.join(", ")) };
+                    println!("{n:<10} {about}{al}");
+                }
+                return Ok(());
+            }
+            let n = name.unwrap();
+            let spec = Spec::Look(looks::canonical(&n).ok_or_else(|| format!("unknown look {n:?}; see `lunascii look --list`"))?);
+            remember(&mut cfg, &spec)?;
+            play(&spec, foreground, cfg)
+        }
+        Cmd::Stop => {
+            if !daemon::stop() {
+                eprintln!("lunascii isn't running");
+            }
+            Ok(())
+        }
+        Cmd::Preview { what, frame, stage, time, output, width, height } => {
+            let spec = Spec::parse(&what)?;
+            let stage = match stage.as_deref() {
+                None => None,
+                Some("rain") => Some(intro::Stage::Rain),
+                Some("assemble") => Some(intro::Stage::Assemble),
+                Some("full") => Some(intro::Stage::Full),
+                Some("sweep") => Some(intro::Stage::Sweep),
+                Some("hold") => Some(intro::Stage::Hold),
+                Some(s) => return Err(format!("unknown stage {s:?} (rain, assemble, full, sweep, hold)")),
+            };
+            if width < 16 || height < 16 || width > 16384 || height > 16384 {
+                return Err("preview size must be between 16 and 16384 pixels".into());
+            }
+            let o = preview::PreviewOptions { width, height, frame, stage, time };
+            preview::write(&spec, &cfg, &o, &output)?;
+            eprintln!("wrote {}", output.display());
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match main_inner() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("lunascii: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
