@@ -179,16 +179,69 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let p = config_path();
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
+            Ok(s) => Config::from_toml(&s).map_err(|e| format!("{}: {e}", p.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(format!("{}: {e}", p.display())),
         }
     }
 
+    /// Parses a config file. Files from v0.1 (no `version` key) stored every
+    /// setting, defaults included; values equal to v0.1's defaults are
+    /// dropped from them so the current defaults apply instead.
+    pub fn from_toml(s: &str) -> Result<Config, String> {
+        let mut t: toml::Table = toml::from_str(s).map_err(|e| e.to_string())?;
+        if t.remove("version").is_none() {
+            let old: &[(&str, &str, toml::Value)] = &[
+                ("display", "cell_width", 8.into()),
+                ("display", "cell_height", 16.into()),
+                ("convert", "cell_width", 8.into()),
+                ("convert", "cell_height", 16.into()),
+                ("intro", "rain", 1.2.into()),
+                ("intro", "assemble", 1.8.into()),
+                ("intro", "full", 0.5.into()),
+                ("intro", "sweep", 1.4.into()),
+                ("intro", "hold", 1.0.into()),
+                ("intro", "still_rescramble", true.into()),
+            ];
+            for (sec, key, v) in old {
+                if let Some(toml::Value::Table(st)) = t.get_mut(*sec) {
+                    if st.get(*key) == Some(v) {
+                        st.remove(*key);
+                    }
+                }
+            }
+        }
+        t.try_into().map_err(|e: toml::de::Error| e.to_string())
+    }
+
+    /// The config as TOML, holding only settings that differ from the
+    /// defaults (so improved defaults reach existing users).
+    pub fn to_toml(&self) -> Result<String, String> {
+        let mine = toml::Table::try_from(self).map_err(|e| e.to_string())?;
+        let base = toml::Table::try_from(Config::default()).map_err(|e| e.to_string())?;
+        let mut out = toml::Table::new();
+        out.insert("version".into(), 2.into());
+        for (sec, v) in mine {
+            match (v, base.get(&sec)) {
+                (toml::Value::Table(t), Some(toml::Value::Table(bt))) => {
+                    let diff: toml::Table = t.into_iter().filter(|(k, v)| bt.get(k) != Some(v)).collect();
+                    if !diff.is_empty() {
+                        out.insert(sec, toml::Value::Table(diff));
+                    }
+                }
+                (v, b) if b != Some(&v) => {
+                    out.insert(sec, v);
+                }
+                _ => {}
+            }
+        }
+        toml::to_string(&out).map_err(|e| e.to_string())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let p = config_path();
         std::fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
-        let s = toml::to_string(self).map_err(|e| e.to_string())?;
+        let s = self.to_toml()?;
         std::fs::write(&p, s).map_err(|e| format!("{}: {e}", p.display()))
     }
 
@@ -248,6 +301,30 @@ mod tests {
         let m: Config = toml::from_str("[display]\nstyle = \"mono\"\nbrightness = -4.0\n").unwrap();
         assert_eq!(m.tone().mono, Some(m.foreground()));
         assert_eq!(m.tone().brightness, 0.0);
+    }
+    #[test]
+    fn v1_files_get_new_defaults_and_saves_keep_only_changes() {
+        // what v0.1 wrote: every key, old defaults included
+        let v1 = toml::to_string(&Config::default()).unwrap().replace("cell_width = 6", "cell_width = 8").replace("cell_height = 12", "cell_height = 16")
+            + "\n";
+        let v1 = v1.replace("still_rescramble = false", "still_rescramble = true");
+        let c = Config::from_toml(&v1).unwrap();
+        assert_eq!((c.display.cell_width, c.display.cell_height), (6, 12));
+        assert!(!c.intro.still_rescramble);
+        // a value the user really chose survives
+        let c = Config::from_toml("[display]\ncell_width = 10\n").unwrap();
+        assert_eq!(c.display.cell_width, 10);
+        // saving writes only what differs, and a v2 file is taken as is
+        let mut c = Config::default();
+        c.intro.still_rescramble = true;
+        c.display.cell_width = 8;
+        c.wallpaper.current = Some("look:aurora".into());
+        let s = c.to_toml().unwrap();
+        assert!(s.contains("version = 2") && s.contains("still_rescramble = true") && !s.contains("brightness"), "{s}");
+        let back = Config::from_toml(&s).unwrap();
+        assert!(back.intro.still_rescramble);
+        assert_eq!(back.display.cell_width, 8);
+        assert_eq!(back.wallpaper.current.as_deref(), Some("look:aurora"));
     }
     #[test]
     fn colours_parse() {

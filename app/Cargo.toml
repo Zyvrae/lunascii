@@ -1,0 +1,12 @@
+[package]
+name = "lunascii-app"
+version = "0.1.0"
+edition = "2021"
+description = "Settings app for lunascii"
+license = "MIT"
+
+[dependencies]
+lunascii = { path = "..", default-features = false }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+toml = { version = "1", default-features = false, features = ["display", "serde"] }
+winit = { version = "0.30", default-features = false, features = ["x11"] }

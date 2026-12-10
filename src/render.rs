@@ -223,7 +223,7 @@ mod tests {
         for r in 0..3 {
             grid.set(0, r, Cell::new(g('█'), [9, 9, 9]));
         }
-        p.paint(&mut canvas, w as usize, &grid, &mut vec![Cell::INVALID; 3], &mut Vec::new());
+        p.paint(&mut canvas, w as usize, &grid, &mut [Cell::INVALID; 3], &mut Vec::new());
         assert!(canvas.iter().all(|&px| px == 0xff090909));
     }
 
@@ -253,8 +253,8 @@ mod tests {
         grid.set(1, 1, Cell::new(g('█'), [255, 255, 255]));
         let mut a = vec![0u32; (w * h) as usize];
         let mut b = vec![0u16; (w * h) as usize];
-        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut a, w as usize, &grid, &mut vec![Cell::INVALID; 4], &mut Vec::new());
-        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut b, w as usize, &grid, &mut vec![Cell::INVALID; 4], &mut Vec::new());
+        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut a, w as usize, &grid, &mut [Cell::INVALID; 4], &mut Vec::new());
+        Painter::new(w, h, 2, 2, [0, 0, 0]).paint(&mut b, w as usize, &grid, &mut [Cell::INVALID; 4], &mut Vec::new());
         for (x, y) in a.iter().zip(&b) {
             let r = (x >> 16) & 255;
             let g = (x >> 8) & 255;

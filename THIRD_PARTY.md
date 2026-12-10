@@ -135,3 +135,17 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## Inter — settings app font
+
+`app/assets/Inter-Regular.ttf` and `app/assets/Inter-SemiBold.ttf` are from
+Inter by Rasmus Andersson (<https://github.com/rsms/inter>), licensed under the
+SIL Open Font License 1.1. The full licence text is in
+[app/assets/Inter-OFL.txt](app/assets/Inter-OFL.txt).
+
+## Preview picture
+
+The images in `docs/previews/` are rendered from “Red suit anime girl
+temple” (<https://commons.wikimedia.org/wiki/File:Red_suit_anime_girl_temple.png>),
+Wikimedia Commons, released under CC0 1.0 (public domain dedication). The
+picture itself is not part of the repository.

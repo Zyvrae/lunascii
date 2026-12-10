@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Renders the preview PNGs in docs/previews: every intro stage over a still
-# image and every look. Usage: scripts/previews.sh <image.luna> [clip.luna]
+# Renders the preview PNGs in docs/previews: each of the six intros part-way
+# through over a still image, the image itself, a clip frame and every look. Usage: scripts/previews.sh <image.luna> [clip.luna]
 set -euo pipefail
 bin=${BIN:-target/release/lunascii}
 out=${OUT:-docs/previews}
@@ -8,8 +8,8 @@ W=${W:-1920}
 H=${H:-1080}
 mkdir -p "$out"
 still=${1:?usage: $0 <image.luna> [clip.luna]}
-for s in rain assemble full sweep hold; do
-  "$bin" preview "$still" --stage "$s" --width "$W" --height "$H" -o "$out/intro-$s.png"
+for i in rain:0.3 bloom:0.45 scanline:0.5 decode:0.5 dissolve:0.5 cascade:0.45; do
+  "$bin" preview "$still" --intro "${i%%:*}" --at "${i##*:}" --width "$W" --height "$H" -o "$out/intro-${i%%:*}.png"
 done
 "$bin" preview "$still" --width "$W" --height "$H" -o "$out/image.png"
 if [ -n "${2:-}" ]; then

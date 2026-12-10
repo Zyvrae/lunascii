@@ -416,7 +416,7 @@ mod tests {
     fn rejects_bad_input() {
         let h = header(true, 1);
         let f = frame(0, h.cells());
-        let bytes = encode(&h, &[f.clone()]);
+        let bytes = encode(&h, std::slice::from_ref(&f));
         assert!(Clip::from_bytes(b"NOPE".to_vec()).is_err());
         assert!(Clip::from_bytes(bytes[..bytes.len() - 3].to_vec()).is_err());
         let mut v = bytes.clone();

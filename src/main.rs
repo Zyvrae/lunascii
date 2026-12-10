@@ -81,7 +81,7 @@ enum Cmd {
 
 #[derive(Args, Clone, Default)]
 struct ConvertArgs {
-    /// Cell size in pixels, WxH (default 8x16)
+    /// Cell size in pixels, WxH (default 6x12)
     #[arg(long)]
     cell: Option<String>,
     /// Screen size to frame the clip for, WxH (default 1920x1080)

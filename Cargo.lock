@@ -1250,8 +1250,9 @@ name = "lunascii-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
- "image",
  "lunascii",
+ "toml",
+ "winit",
 ]
 
 [[package]]
