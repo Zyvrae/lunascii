@@ -2,9 +2,11 @@
 
 Turn any video or photo into a live ASCII wallpaper. Tiny, fast and under 50 MB of RAM.
 
+![a busy room scene in the default Classic style](docs/previews/room.png)
+
 ![a still image after the intro](docs/previews/image.png)
 
-<sub>Source picture: [“Red suit anime girl temple”](https://commons.wikimedia.org/wiki/File:Red_suit_anime_girl_temple.png), Wikimedia Commons, CC0.</sub>
+<sub>Top: a cluttered room illustration drawn procedurally by [scripts/room.py](scripts/room.py) as a busy test scene (CC0, not real anime art: no CC0 anime room could be found). Bottom: [“Red suit anime girl temple”](https://commons.wikimedia.org/wiki/File:Red_suit_anime_girl_temple.png), Wikimedia Commons, CC0.</sub>
 
 lunascii is a wallpaper for Wayland compositors that speak **wlr-layer-shell**
 (Hyprland, Sway, river, Wayfire, …). Its design is *convert once, play
@@ -15,20 +17,39 @@ redrawing only the cells that changed.
 
 - **Convert** videos (system `ffmpeg` CLI, piped raw frames, nothing linked) or images (PNG, JPEG, WebP, BMP)
 - **Play** on every monitor, HiDPI and fractional-scale aware, paced by frame callbacks (it costs nothing while hidden)
-- **Sharp by default**: 6×12 px cells (320×90 at 1080p), edge-aware glyphs (`| / _ \` follow outlines, Acerola-style), each cell over a darkened tint of its own colour, gamma-correct sampling, light ordered dithering and JetBrains Mono Bold scaled to fill the cell
-- **Six intros**, drawn in characters and tinted with the picture's five dominant colours: palette rain, radial bloom from the brightest point, scanline decode, scramble decode, noise dissolve and glyph cascade. A random one plays on each start (or pick one, or turn them off)
+- **Real ASCII by default** (*Classic*): glowing glyphs on pure black. Glyphs take the source colour boosted (brightness ×1.4, saturation ×1.3); anything under 15 % luminance becomes a space, so the picture floats out of the dark. 6×12 px cells (320×90 at 1080p), density ramp `` .:-=+*vxzucnoQ0$8B%#@``, edge glyphs (`| / _ \`) only on strong contours, gamma-correct sampling and JetBrains Mono Bold scaled to fill the cell. *Colour* (tinted cell backgrounds) and *Mono* are options
+- **Six intros**, drawn in characters and tinted with the picture's five dominant colours: palette rain, radial bloom from the brightest point, scanline decode, scramble decode, noise dissolve and glyph cascade. Each start chains 2–3 of them at random (e.g. rain → decode → bloom), about 5 s in all, handing over tile by tile. Or a fixed chain, a single one, or off
 - **Still pictures are fully static** after the intro: no redraws, 0 % CPU (idle flicker is opt-in)
 - **9 built-in looks** that need no file: matrix rain, doom fire, aurora, plasma, starfield, tunnel, TV static, glitch, scramble
 - **lunascii-app**, an optional settings window (separate process, exits when closed) with a live preview, your library, drag-and-drop import and every setting
 
-![before and after](docs/previews/old-vs-new.png)
+![v0.1 against the new Classic default](docs/previews/old-vs-new.png)
 
-## Install
+At 1:1 (busy room, v0.1 left, now right):
+
+![1:1 crop](docs/previews/old-vs-new-crop.png)
+
+| a chained intro: rain → decode → bloom, 35 % in | 70 % in |
+|---|---|
+| ![](docs/previews/intro-chain-35.png) | ![](docs/previews/intro-chain-70.png) |
+
+## Build and install
 
 ```bash
-cargo build --release --workspace
+cargo build --release          # builds both binaries (the workspace's default members)
+```
+
+This produces two binaries:
+
+| binary | what it is |
+|---|---|
+| `target/release/lunascii` | the wallpaper player and CLI (about 3.3 MiB) |
+| `target/release/lunascii-app` | the optional settings window (about 10 MiB) |
+
+```bash
 install -Dm755 target/release/lunascii ~/.local/bin/lunascii
 install -Dm755 target/release/lunascii-app ~/.local/bin/lunascii-app   # optional
+cargo build --release -p lunascii   # just the wallpaper, if you don't want the app
 ```
 
 Rust dependencies come from crates.io. The bundled font is compiled into the
@@ -46,6 +67,7 @@ lunascii stop
 lunascii convert clip.mp4 -o clip.luna --cell 6x12 --size 2560x1440 --mono
 lunascii preview clip.luna --frame 30 -o out.png                # headless, no Wayland
 lunascii preview clip.luna --intro bloom --at 0.4 -o intro.png  # an intro, 40 % in
+lunascii preview clip.luna --intro rain,decode,bloom --at 0.5 -o chain.png
 ```
 
 `set`, `look` and `run` detach and log to `$XDG_RUNTIME_DIR/lunascii.log`
@@ -59,22 +81,48 @@ lunascii preview clip.luna --intro bloom --at 0.4 -o intro.png  # an intro, 40 %
 
 ```bash
 lunascii-app                      # or: lunascii-app ~/Pictures/room.png  (imports it)
+lunascii-app --fps                # with a frame-time overlay
 ```
 
 | Library | Looks | Settings |
 |---|---|---|
 | ![library](docs/screenshots/app-library.png) | ![looks](docs/screenshots/app-looks.png) | ![settings](docs/screenshots/app-settings.png) |
 
-Drop a video or photo anywhere on the window (or use *Add file…*) to convert it
-into your library; progress shows on its card. Pick a wallpaper or look and
-adjust style, glyphs, cell size, brightness/contrast/saturation and the intro
-while the preview updates live. **Apply** saves the config and restarts the
-wallpaper. The app is a separate process: the wallpaper's memory doesn't change
-while it is open, and it exits completely when closed.
+Pick a wallpaper or look and adjust style, glyphs, cell size,
+brightness/contrast/saturation and the intro. **Apply** saves the config and
+restarts the wallpaper. The app is a separate process: the wallpaper's memory
+doesn't change while it is open, and it exits completely when closed.
 
-On Wayland desktops that run XWayland, the window opens through X11, because
-winit cannot receive dropped files on native Wayland yet. Pass `--wayland` (or
-set `LUNASCII_APP_WAYLAND=1`) to open it natively without drag and drop.
+It is built to sit idle at 0 % CPU:
+
+- Every preview (library cards, looks gallery, the big Settings preview) is a
+  **still thumbnail**, rendered once at preview size off the UI thread and cached
+  in `~/.cache/lunascii/previews/`. Nothing animates or redraws by itself.
+- **Hover** a preview to play it; it stops and goes back to the still on
+  mouse-out. Only one plays at a time, at preview size and at most 30 fps, and
+  only changed regions are uploaded. Scenes are pre-loaded in the background,
+  so the first frame is ready when the pointer arrives. Click the big preview
+  to replay the intro.
+- **Sliders** update the preview 100 ms after you stop moving and commit on
+  release. Converting and re-rendering run on worker threads, with progress on
+  the card.
+
+| option | |
+|---|---|
+| `--page library\|looks\|settings` | page to open on |
+| `--select NAME` | wallpaper or look to select |
+| `--wayland` | native Wayland window (the default when `WAYLAND_DISPLAY` is set): sharp at fractional scales |
+| `--x11` | open through XWayland instead. Needed for **drag and drop**: winit can't receive dropped files on native Wayland yet. *Add file…* works on both |
+| `--fps` | overlay: frame rate, ms between frames, CPU ms per frame, texture upload rate, and the hover animation's first-frame latency |
+
+Native Wayland is the default because it renders at the real fractional scale;
+through XWayland at 1.25× the window is rendered small and upscaled (blurry).
+Both ran at a steady 30 fps in testing. `LUNASCII_APP_X11=1` also selects X11.
+
+**xkbcommon "Compose" warning.** With `LANG=C` or a locale without a Compose
+table, libxkbcommon logs `xkbcommon: ERROR: couldn't find a Compose file for
+locale …`. It's harmless (only dead-key compose sequences are affected), so the
+app sets `XKB_LOG_LEVEL=critical` unless you set `XKB_LOG_LEVEL` yourself.
 
 ### Convert options
 
@@ -103,12 +151,13 @@ on load.)
 current = "look:aurora"        # or a .luna path; used by `lunascii run`
 
 [display]
-style = "colour"               # colour (tinted cell backgrounds) | classic (black bg) | mono
-tint = 0.3                     # colour style: background brightness vs the cell's colour
+style = "classic"              # classic (glyphs on black) | colour (tinted cell backgrounds) | mono
+black = 0.15                   # cells darker than this (luminance 0–1) become spaces
+tint = 0.3                     # colour style only: background brightness vs the cell's colour
 charset = ""                   # override a clip's glyphs: a preset name or the glyphs
-brightness = 1.05
+brightness = 1.4               # glyph colour boost
 contrast = 1.15
-saturation = 1.25
+saturation = 1.3
 cell_width = 6                 # logical px, for looks
 cell_height = 12
 background = "#000000"
@@ -117,11 +166,15 @@ pixel_format = "auto"          # auto | xrgb8888 | rgb565 (auto: RGB565 from ~14
 
 [intro]
 enabled = true
-style = "random"               # random | rain | bloom | scanline | decode | dissolve | cascade | off
+style = "random"               # random: 2–3 different intros chained, new every start
+                               # random-one: one random intro
+                               # a fixed chain: "rain, decode, bloom"
+                               # one kind: rain | bloom | scanline | decode | dissolve | cascade
+                               # off
+length = 5.0                   # seconds for the whole intro (a chain shares it)
 rain_palette = "wallpaper"     # wallpaper (the picture's colours) | green
 speed = 1.0                    # 2.0 = twice as fast
-length = 3.0                   # seconds, for every intro but rain
-rain = 0.9                     # the rain intro's stages, in seconds
+rain = 0.9                     # the rain intro's own stages, in seconds (stretched to fit)
 assemble = 1.2
 full = 0.25
 sweep = 0.8
@@ -153,9 +206,10 @@ cell's brightness (luminance for mono; half luminance, half max-channel for
 colour, so saturated blues don't vanish) is stretched over the clip's 1–99 %
 range, nudged by a 4×4 Bayer dither and picked from the ramp. A Sobel filter
 over the samples and a per-cell structure tensor find cells that sit on a
-clear, single-direction edge; those get `|`, `/`, `\`, `_` or `-` instead of a
-density glyph. Source colours are stored; the player lifts them for the glyph
-and darkens them for the cell background. A small colour drift on an unchanged
+strong, single-direction edge (a high threshold, so busy textures keep density
+glyphs); those get `|`, `/`, `\`, `_` or `-`. Source colours are stored. The
+player boosts them for the glyph, turns cells under the black level into spaces
+and, in the Colour style only, darkens them for a cell background. A small colour drift on an unchanged
 glyph is held, which cuts flicker and file size.
 
 **`.luna` format.** A tiny header (size, fps, frame count, ramp, edge glyphs) followed by one zstd
@@ -181,16 +235,24 @@ at 1080p), which the compositor maps too. PSS is about 10 MiB lower.
 
 | content (1920×1080, 320×90 cells) | RSS | CPU (one core) |
 |---|---|---|
-| still image (after the intro) | 22.3 MiB | 0 % (no redraws) |
-| 3 s clip (`testsrc2`, typical motion) | 23.1 MiB | 4 % |
+| still image (after the intro): busy room / temple | 22.3 / 22.4 MiB | 0 % (no redraws) |
+| 3 s clip (`testsrc2`, typical motion) | 23.1 MiB | 3–4 % |
 | 3 s clip, worst case (high motion, most cells change every frame) | 27.1 MiB | 11–14 % |
 | looks: matrix / glitch / scramble | 21.9–22.5 MiB | 2 % / < 0.1 % / < 0.1 % |
 | looks: aurora / starfield / static | 21.9–22.2 MiB | 4 % / 8 % / 7 % |
 | looks: fire / plasma / tunnel | 22.1–23.0 MiB | 12 % / 14 % / 24 % |
 | **3840×2160 at scale 2 (RGB565)**: image / worst-case clip | 38.8 / 43.0 MiB | 0 % / 27 % |
 
-The settings app is a separate process and only runs while its window is open
-(about 155 MiB in this container with Mesa's software OpenGL; less on a GPU driver).
+The settings app is a separate process and only runs while its window is open.
+In this container it uses Mesa's software OpenGL (llvmpipe), which inflates both
+its CPU and memory; on a GPU driver both are lower:
+
+| settings app (1920×1080 window, llvmpipe) | CPU (all threads) | RSS |
+|---|---|---|
+| idle (pointer resting anywhere, including on a preview after mouse-out) | 0 % | 135–160 MiB |
+| hovering a look card (20 fps) | ~105 % (app threads ~9 %, rest is llvmpipe) | ~165 MiB |
+| hovering the big preview with a full-motion clip (30 fps, worst case) | 145–165 % | 177–193 MiB |
+| dragging a slider | ~255 % (app threads ~28 %) | plateaus at ~210 MiB |
 
 Set `LUNASCII_STATS=1` to have a running instance log its frame rate and cells
 redrawn per frame every 5 s. To measure on your own machine:
@@ -209,6 +271,7 @@ scripts/measure.sh ~/.local/share/lunascii/waves.luna   # or look:plasma
   under the SIL Open Font License 1.1 ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
 - [**Inter**](https://github.com/rsms/inter) is bundled in the settings app
   under the SIL Open Font License 1.1 ([app/assets/Inter-OFL.txt](app/assets/Inter-OFL.txt)).
+- The busy room scene is drawn by [scripts/room.py](scripts/room.py) for this project (CC0).
 - Preview picture: [“Red suit anime girl temple”](https://commons.wikimedia.org/wiki/File:Red_suit_anime_girl_temple.png)
   from Wikimedia Commons, dedicated to the public domain (CC0).
 
