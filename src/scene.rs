@@ -160,3 +160,52 @@ impl Scene {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::{ClipWriter, Header};
+
+    fn still_clip(name: &str) -> PathBuf {
+        let (c, r) = (16u16, 8u16);
+        let n = c as usize * r as usize;
+        let h = Header::new(c, r, 30.0, 1, true, DEFAULT_RAMP, "|/_\\-");
+        let p = std::env::temp_dir().join(format!("lunascii-scene-{}-{name}.luna", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        let mut w = ClipWriter::new(f, h, 1).unwrap();
+        let levels: Vec<u8> = (0..n).map(|i| (i % 20) as u8 + 1).collect();
+        let rgb: Vec<u8> = (0..n * 3).map(|i| (i * 37 % 256) as u8).collect();
+        w.push(&levels, Some(&rgb)).unwrap();
+        w.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn stills_are_static_after_the_intro_unless_flicker_is_on() {
+        let p = still_clip("static");
+        let mut cfg = Config::default();
+        let mut s = Scene::new(&Spec::Clip(p.clone()), 16, 8, &cfg).unwrap();
+        let end = s.intro_length();
+        assert!(end > 0.0 && !s.is_static(0.0));
+        s.update(end + 0.01).unwrap();
+        let a = s.grid().cells.clone();
+        assert!(s.is_static(end + 0.01));
+        for t in [end + 0.5, end + 7.3, end + 600.0] {
+            s.update(t).unwrap();
+            assert!(s.grid().cells == a, "a still changed at {t}");
+        }
+        cfg.intro.still_rescramble = true;
+        cfg.intro.rescramble = 0.5;
+        let mut s = Scene::new(&Spec::Clip(p.clone()), 16, 8, &cfg).unwrap();
+        let end = s.intro_length();
+        s.update(end + 0.01).unwrap();
+        assert!(!s.is_static(end + 0.01));
+        let a = s.grid().cells.clone();
+        let changed = (1..40).any(|k| {
+            s.update(end + k as f32 * RESCRAMBLE_SLOT).unwrap();
+            s.grid().cells != a
+        });
+        assert!(changed, "opt-in flicker never changed a glyph");
+        std::fs::remove_file(p).ok();
+    }
+}
