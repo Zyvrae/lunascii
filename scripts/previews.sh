@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Renders the preview PNGs in docs/previews: each of the six intros part-way
+# Renders preview PNGs (into target/previews by default): each of the six intros part-way
 # through over a still image, the image itself, a clip frame and every look. Usage: scripts/previews.sh <image.luna> [clip.luna]
 set -euo pipefail
 bin=${BIN:-target/release/lunascii}
-out=${OUT:-docs/previews}
+out=${OUT:-target/previews}
 W=${W:-1920}
 H=${H:-1080}
 mkdir -p "$out"
